@@ -1,10 +1,11 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Plus, Search, Users as UsersIcon, RefreshCw, Trash2, KeyRound, Mail } from 'lucide-react';
 import { api, fullName, formatNumber } from '../api.js';
 import { useData, useToast, useLiveEvents, Drawer, Confirm, Field, Toggle, Avatar, Empty, CopyField, useForm, PasswordInput } from '../components/ui.jsx';
 import { useDirectory, DestinationPicker, describeDest } from '../components/Destination.jsx';
 import { useFieldDefs, CustomFieldInputs } from '../components/CustomFields.jsx';
 import { usePresence, PresenceBadge } from '../components/Presence.jsx';
+import Forwarding from '../components/Forwarding.jsx';
 
 // Easy-to-read random password (no 0/O, 1/l/I).
 const PW_CHARS = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -74,6 +75,8 @@ function UserDrawer({ me, user, dnd, phones, onClose, onSaved }) {
   const [busy, setBusy] = useState(false);
   const [confirm, setConfirm] = useState(false);
   const [dndOn, setDnd] = useState(dnd);
+  const [fwd, setFwd] = useState(null);
+  useEffect(() => { if (user.id) api.get(`/api/users/${user.id}/forward`).then(setFwd).catch(() => setFwd({ number: '', on: false })); }, [user.id]);
   const toast = useToast();
 
   const save = async () => {
@@ -94,7 +97,8 @@ function UserDrawer({ me, user, dnd, phones, onClose, onSaved }) {
     } catch (e) { setErr(e.message); } finally { setBusy(false); }
   };
   const del = async () => { await api.del(`/api/users/${user.id}`); toast('User deleted'); onSaved(); };
-  const toggleDnd = async (v) => { setDnd(v); await api.post(`/api/users/${user.id}/dnd`, { dnd: v }); toast(v ? 'Do not disturb on' : 'Do not disturb off'); };
+  // One status at a time: DND turns forwarding off, and forwarding turns DND off.
+  const toggleDnd = async (v) => { setDnd(v); if (v && fwd) setFwd({ ...fwd, on: false }); await api.post(`/api/users/${user.id}/dnd`, { dnd: v }); toast(v ? 'Do not disturb on' : 'Do not disturb off'); };
   const host = window.location.hostname;
   const nd = f.noanswer_dest?.type === 'voicemail' && !f.noanswer_dest?.target ? { type: 'voicemail-self' } : f.noanswer_dest;
 
@@ -147,6 +151,8 @@ function UserDrawer({ me, user, dnd, phones, onClose, onSaved }) {
           checked={!!f.email && f.send_login} onChange={set('send_login')} />}
         {user.has_login && !(me && user.id === me.id) && <Toggle title="Remove sign-in" description="They keep their phone and voicemail but can't open this console." checked={f.clear_login} onChange={set('clear_login')} />}
         {!isNew && <Toggle title="Do not disturb" description="Calls skip this user's phones. Users can also dial *76." checked={dndOn} onChange={toggleDnd} />}
+        {!isNew && fwd && <Forwarding key={fwd.on ? 'on' : 'off'} other path={`/api/users/${user.id}/forward`} initial={fwd}
+          onSaved={(r) => { setFwd(r); if (r.on) setDnd(false); }} />}
         {isNew && <>
           <div className="section-title">Notifications</div>
           <Toggle title="Email new voicemails" checked={f.notify_voicemail} onChange={set('notify_voicemail')} />

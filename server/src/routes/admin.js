@@ -225,16 +225,18 @@ export default async function adminRoutes(app, { ami }) {
     return { ok: true };
   });
   app.post('/api/my/dnd', async (req) => setDnd(req.user.extension, !!req.body?.dnd));
-  app.post('/api/my/forward', async (req) => {
-    const number = String(req.body?.number ?? '').replace(/[^0-9*#+]/g, '');
-    if (req.body?.on && !number) throw bad('Enter the number to forward your calls to.');
-    if (number === req.user.extension) throw bad("You can't forward calls to your own extension.");
-    const groups = req.body?.groups === undefined ? undefined : !!req.body.groups;
-    const r = await setForward(ami, req.user.extension, { number, on: !!req.body?.on, groups });
-    if (r.on) await ami.action({ Action: 'DBDel', Family: 'DND', Key: req.user.extension }).catch(() => null);
-    pushUserState(req.user.extension).catch(() => {});
+  app.post('/api/my/forward', async (req) => changeForward(req.user.extension, req.body));
+  // Turning forwarding on clears Do Not Disturb (one status at a time; see setDnd).
+  async function changeForward(ext, body) {
+    const number = String(body?.number ?? '').replace(/[^0-9*#+]/g, '');
+    if (body?.on && !number) throw bad('Enter the number to forward calls to.');
+    if (number === ext) throw bad("Calls can't forward to the same extension.");
+    const groups = body?.groups === undefined ? undefined : !!body.groups;
+    const r = await setForward(ami, ext, { number, on: !!body?.on, groups });
+    if (r.on) await ami.action({ Action: 'DBDel', Family: 'DND', Key: ext }).catch(() => null);
+    pushUserState(ext).catch(() => {});
     return r;
-  });
+  }
   // Click-to-call from the console: ring my phones, then dial the number once I pick up.
   app.post('/api/my/call', async (req) => clickToCall(ami, { extension: req.user.extension, number: req.body?.number }));
   app.get('/api/my/webphone', async (req) => {
@@ -421,6 +423,17 @@ export default async function adminRoutes(app, { ami }) {
     const u = await one('SELECT extension FROM users WHERE id=$1', [req.params.id]);
     if (!u) throw notFound();
     return setDnd(u.extension, !!req.body?.dnd);
+  });
+  // An admin's view of a user's call forwarding (the same setting as their My Account and phone's Redirect).
+  app.get('/api/users/:id/forward', async (req) => {
+    const u = await one('SELECT extension FROM users WHERE id=$1', [req.params.id]);
+    if (!u) throw notFound();
+    return getForward(ami, u.extension);
+  });
+  app.post('/api/users/:id/forward', async (req) => {
+    const u = await one('SELECT extension FROM users WHERE id=$1', [req.params.id]);
+    if (!u) throw notFound();
+    return changeForward(u.extension, req.body);
   });
   // Everyone's presence: status (available / dnd / forward + number) from AstDB, and whether their phones are online,
   // ringing or on a call from the extension hints (desk + web phone together).
@@ -989,9 +1002,19 @@ export default async function adminRoutes(app, { ami }) {
   });
   app.get('/api/voicemail/boxes', async (req) => myBoxes(req));
   app.get('/api/voicemail/:mailbox/:id/audio', async (req, reply) => {
-    const m = await findMessage(await ownBox(req, req.params.mailbox), req.params.id);
-    if (!m) throw notFound();
-    reply.type('audio/mpeg').header('cache-control', 'private, max-age=3600').send(await transcode(`${m.file}.wav`));
+    const box = await ownBox(req, req.params.mailbox);
+    // Playing marks the message heard, which moves it from INBOX to Old (and renames it) while this request
+    // may still be reading it: look it up again by its id and retry from the new place.
+    let mp3;
+    for (let tries = 0; !mp3; tries++) {
+      const m = await findMessage(box, req.params.id);
+      if (!m) throw notFound();
+      try { mp3 = await transcode(`${m.file}.wav`); } catch (e) {
+        if (tries >= 3 || !/No such file/.test(e.message)) throw e;
+        await new Promise((r) => setTimeout(r, 300));
+      }
+    }
+    reply.type('audio/mpeg').header('cache-control', 'private, max-age=3600').send(mp3);
   });
   // Whether this server transcribes voicemail, so the Voicemail page knows to offer "Transcribe".
   app.get('/api/voicemail/transcription', async () => { const { enabled, available } = await sttSettings(); return { enabled, available }; });

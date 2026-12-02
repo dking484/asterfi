@@ -55,7 +55,7 @@ export default function Voicemail({ me }) {
                 {multi && <td>{m.groupBox ? <span className="badge">{m.boxName}</span> : <span className="muted">Mine</span>}</td>}
                 <td className="muted" style={{ whiteSpace: 'nowrap' }}>{fmtWhen(m.receivedAt)}</td>
                 <td className="num muted">{fmtDuration(m.duration)}</td>
-                <td><audio controls preload="none" src={audio(m)} onPlay={() => played(m)} /></td>
+                <td><audio controls preload="none" src={audio(m)} onPlaying={() => played(m)} /></td>
                 <td className="actions">
                   <a className="btn ghost sm icon" href={audio(m)} download={`voicemail-${m.msgId}.mp3`} title="Download"><Download size={15} /></a>
                   <button className="btn ghost sm icon" title="Delete" onClick={() => setDel(m)}><Trash2 size={15} /></button>
