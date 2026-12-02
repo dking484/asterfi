@@ -86,6 +86,11 @@ export async function transcriptPdf(c) {
   } else {
     doc.font('Helvetica').fillColor(MUTED).text(t.status === 'done' ? 'No speech in this recording.' : 'This call has not been transcribed.');
   }
+  if (t.turns || t.text) {
+    if (doc.y > doc.page.height - 90) doc.addPage();
+    doc.moveDown(0.8).font('Helvetica-Oblique').fontSize(10).fillColor(MUTED)
+      .text('End of Transcription', 54, doc.y, { width: doc.page.width - 108, align: 'center' });
+  }
 
   doc.end();
   return done;
