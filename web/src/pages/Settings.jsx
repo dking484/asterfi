@@ -5,7 +5,7 @@ import { api, fmtWhen, setTimeZone, formatNumber } from '../api.js';
 import { VoiceSelect, PreviewButton, loadTts, useTts } from '../components/Voices.jsx';
 import { FIELD_TYPES, useFieldDefs } from '../components/CustomFields.jsx';
 import SystemSettings from './SystemSettings.jsx';
-import { useData, useToast, useLiveEvents, Drawer, Confirm, Field, Toggle, Empty, CopyField, useForm, Switch, PasswordInput } from '../components/ui.jsx';
+import { useData, useToast, useLiveEvents, Drawer, Confirm, Field, Toggle, Empty, CopyField, useForm, Switch, PasswordInput, Seg } from '../components/ui.jsx';
 
 // General first, the rest alphabetical.
 const TABS = [['general', 'General'], ['fields', 'Contact Fields'], ['email', 'Email'], ['webhooks', 'Webhooks & API'], ['system', 'System']];
@@ -146,6 +146,7 @@ function General() {
       </div></div>
       <VoiceSettings />
       <TranscriptionSettings />
+      <RecordingRetention />
       <div className="card" style={{ marginTop: 16 }}><div className="card-head"><h2>Backups</h2><div className="spacer" /><span className="muted small">Nightly at 02:30 server time · last 14 kept</span></div>
         {backups && backups.length === 0 ? <div className="card-body muted small">No backups yet. The first runs tonight.</div> : (
           <table className="t"><tbody>{(backups || []).map((b) => (
@@ -233,6 +234,93 @@ function TranscriptionSettings() {
         </Field>
       </div>
     </div>
+  );
+}
+
+// ---------------------------------------------------------------- call recording retention
+const fmtSize = (n) => (n == null ? '—' : n >= 1024 ** 3 ? `${(n / 1024 ** 3).toFixed(1)} GB` : `${(n / 1024 ** 2).toFixed(1)} MB`);
+const RETENTION = [
+  { value: 'keep', label: 'Never delete' },
+  { value: 'days', label: 'Delete after days' },
+  { value: 'size', label: 'Rolling (space limit)' },
+];
+function RecordingRetention() {
+  const { data, reload } = useData('/api/settings/recordings');
+  const [f, setF] = useState(null);
+  const [confirm, setConfirm] = useState(false);
+  const toast = useToast();
+  useEffect(() => { if (data) setF({ mode: data.mode, days: String(data.days), maxGB: String(data.maxGB) }); }, [data]);
+  if (!data || !f) return null;
+  const changed = f.mode !== data.mode || (f.mode === 'days' && Number(f.days) !== data.days) || (f.mode === 'size' && Number(f.maxGB) !== data.maxGB);
+  const save = async () => {
+    setConfirm(false);
+    try {
+      const r = await api.put('/api/settings/recordings', { mode: f.mode, days: Number(f.days), maxGB: Number(f.maxGB) });
+      toast(r.deleted ? `Saved · ${r.deleted} recording${r.deleted === 1 ? '' : 's'} deleted` : 'Recording retention saved');
+      reload();
+    } catch (e) { toast(e.message, 'error'); }
+  };
+  const room = data.diskFreeBytes != null ? data.diskFreeBytes + data.usedBytes : null; // what recordings could grow to
+  const tooBig = f.mode === 'size' && room != null && Number(f.maxGB) * 1024 ** 3 > room;
+  return (
+    <div className="card" style={{ marginTop: 16 }}>
+      <div className="card-head"><h2>Call recordings</h2></div>
+      <div className="card-body">
+        <p className="muted small" style={{ marginTop: 0 }}>
+          {data.count} recording{data.count === 1 ? '' : 's'} using {fmtSize(data.usedBytes)}
+          {data.protectedCount > 0 && ` (${data.protectedCount} protected)`}
+          {data.oldest && ` · oldest ${fmtWhen(data.oldest)}`}
+          {data.diskFreeBytes != null && ` · ${fmtSize(data.diskFreeBytes)} free on disk`}
+        </p>
+        <Field label="Keep recordings">
+          <Seg value={f.mode} onChange={(mode) => setF({ ...f, mode })} options={RETENTION} />
+        </Field>
+        {f.mode === 'days' && <Field label="Delete recordings older than (days)" hint="Checked every 15 minutes.">
+          <input type="number" min="1" max="3650" value={f.days} onChange={(e) => setF({ ...f, days: e.target.value })} style={{ width: 140 }} />
+        </Field>}
+        {f.mode === 'size' && <Field label="Space for recordings (GB)" hint="When recordings go over this, the oldest are deleted until they fit. Checked every 15 minutes.">
+          <input type="number" min="0.1" step="0.1" value={f.maxGB} onChange={(e) => setF({ ...f, maxGB: e.target.value })} style={{ width: 140 }} />
+        </Field>}
+        {tooBig && <div className="alert warn">That's more than this disk has room for ({fmtSize(room)} including what recordings already use), so the disk could fill up before any are deleted.</div>}
+        <p className="muted small">Protected recordings (Protect recording, in a call's details) are never deleted automatically. When a recording is deleted the call stays in Call History, along with its transcript.</p>
+        <button className="btn primary" disabled={!changed} onClick={() => (f.mode === 'keep' ? save() : setConfirm(true))}>Save</button>
+        <NightlyTranscription data={data} onSaved={reload} />
+      </div>
+      {confirm && <Confirm title="Apply recording retention?" confirmLabel="Save and apply"
+        message={f.mode === 'days'
+          ? `Unprotected recordings older than ${f.days} days will be deleted now, and from then on as they reach that age. This can't be undone.`
+          : `If recordings use more than ${f.maxGB} GB, the oldest unprotected ones will be deleted now until they fit. This can't be undone.`}
+        onConfirm={save} onCancel={() => setConfirm(false)} />}
+    </div>
+  );
+}
+
+// Transcribe every recording nobody transcribed by hand, during hours when nobody's calling.
+const STOPPED = { finished: 'all caught up', 'window closed': 'the window closed', 'call in progress': 'paused for a call' };
+function NightlyTranscription({ data, onSaved }) {
+  const [n, setN] = useState(data.nightly);
+  const toast = useToast();
+  useEffect(() => setN(data.nightly), [data]);
+  const changed = n.enabled !== data.nightly.enabled || n.start !== data.nightly.start || n.end !== data.nightly.end;
+  const save = async () => {
+    try { await api.put('/api/settings/recordings/nightly', n); toast('Overnight transcription saved'); onSaved(); } catch (e) { toast(e.message, 'error'); }
+  };
+  const last = data.lastNightlyRun;
+  return (
+    <>
+      <div className="section-title">Overnight transcription</div>
+      {!data.sttAvailable && <div className="alert warn">Transcription isn't installed on this server.</div>}
+      <Toggle title="Transcribe recorded calls overnight" description="Every recorded call nobody transcribed by hand is transcribed during these hours, one at a time, newest first. It pauses while a call is in progress." checked={n.enabled} onChange={(enabled) => setN({ ...n, enabled })} />
+      {n.enabled && <div className="row">
+        <Field label="From"><input type="time" value={n.start} onChange={(e) => setN({ ...n, start: e.target.value })} /></Field>
+        <Field label="Until"><input type="time" value={n.end} onChange={(e) => setN({ ...n, end: e.target.value })} /></Field>
+      </div>}
+      <p className="muted small">
+        {data.untranscribed} recorded call{data.untranscribed === 1 ? '' : 's'} waiting to be transcribed. Times are in the system time zone.
+        {last && ` Last run ${fmtWhen(last.at)}: ${last.done} transcribed${last.failed ? `, ${last.failed} failed` : ''} (${STOPPED[last.stopped] || last.stopped}).`}
+      </p>
+      <button className="btn primary" disabled={!changed} onClick={save}>Save</button>
+    </>
   );
 }
 

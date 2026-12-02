@@ -277,3 +277,15 @@ ALTER TABLE calls ADD COLUMN IF NOT EXISTS read_by text[] NOT NULL DEFAULT '{}';
 -- v0.20: voicemail transcripts (faster-whisper). Status: pending | done | failed; NULL = never transcribed.
 ALTER TABLE voicemails ADD COLUMN IF NOT EXISTS transcript text;
 ALTER TABLE voicemails ADD COLUMN IF NOT EXISTS transcript_status text;
+
+-- v0.21: transcripts of recorded calls, made only when someone asks (Transcribe in the call's details).
+-- Status: pending | done | failed; NULL = never transcribed.
+ALTER TABLE calls ADD COLUMN IF NOT EXISTS transcript text;
+ALTER TABLE calls ADD COLUMN IF NOT EXISTS transcript_status text;
+-- Recordings saved as two sides get a transcript in turns: [{ who: 'caller' | 'answer', start, end, text }].
+ALTER TABLE calls ADD COLUMN IF NOT EXISTS transcript_segments jsonb;
+
+-- v0.22: call recording retention (Settings > General > Call recordings). A protected recording is never
+-- deleted automatically; recording_deleted_at is when retention removed the audio (the call row stays).
+ALTER TABLE calls ADD COLUMN IF NOT EXISTS recording_protected boolean NOT NULL DEFAULT false;
+ALTER TABLE calls ADD COLUMN IF NOT EXISTS recording_deleted_at timestamptz;

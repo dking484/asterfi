@@ -1,7 +1,8 @@
 #!/opt/asterfi/stt/venv/bin/python
 """Transcribe a voicemail with faster-whisper (CPU, int8). Called by the AsterFi service.
 
-usage: whisper_stt.py [--model base.en] [--revision HASH] FILE.wav   prints the transcript on stdout
+usage: whisper_stt.py [--model base.en] [--revision HASH] [--segments] FILE.wav   prints the transcript on stdout
+       (--segments: one JSON line per segment with its start/end in seconds, for call transcripts)
        whisper_stt.py --download MODEL [--revision HASH]             fetches a model into the models folder
 
 --revision pins the model to a Hugging Face commit (AsterFi's compatibility.json lists the tested ones).
@@ -15,6 +16,7 @@ ap.add_argument('file', nargs='?')
 ap.add_argument('--model', default='base.en')
 ap.add_argument('--download', metavar='MODEL')
 ap.add_argument('--revision', default=None)
+ap.add_argument('--segments', action='store_true', help='one JSON line per spoken segment: {"start", "end", "text"}')
 args = ap.parse_args()
 
 import numpy as np  # noqa: E402
@@ -51,4 +53,10 @@ model = WhisperModel(args.model, device='cpu', compute_type='int8', download_roo
                      cpu_threads=max(1, (os.cpu_count() or 2) - 1))
 segments, _ = model.transcribe(load_audio(args.file), language='en' if args.model.endswith('.en') else None,
                                beam_size=5, vad_filter=True, condition_on_previous_text=False)
-print(' '.join(s.text.strip() for s in segments).strip())
+if args.segments:
+    import json
+    for s in segments:
+        if s.text.strip():
+            print(json.dumps({'start': round(s.start, 2), 'end': round(s.end, 2), 'text': s.text.strip()}), flush=True)
+else:
+    print(' '.join(s.text.strip() for s in segments).strip())

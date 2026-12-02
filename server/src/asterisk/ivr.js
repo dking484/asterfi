@@ -49,7 +49,9 @@ export function compileFlow(flow, tz) {
   if (start?.data?.record) {
     L.push(' same => n,GotoIf($["${ASTERFI_REC}"!=""]?recd)',
       ' same => n,Set(__ASTERFI_REC=${CHANNEL(linkedid)})',
-      ` same => n,MixMonitor(${RECORDINGS}/\${ASTERFI_REC}.wav,b)`,
+      // Each side in its own file, so a transcript can say who said what: -in is the caller (audio read from
+      // this channel), -out is our side (what the caller hears). No mixed copy; playback mixes the two.
+      ` same => n,MixMonitor(,br(${RECORDINGS}/\${ASTERFI_REC}-in.wav)t(${RECORDINGS}/\${ASTERFI_REC}-out.wav))`,
       ' same => n,UserEvent(AsterFiRecording,File: ${ASTERFI_REC})',
       ' same => n(recd),NoOp()');
   }

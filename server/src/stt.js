@@ -24,22 +24,28 @@ let queue = Promise.resolve();
 const serial = (fn) => { const next = queue.then(fn, fn); queue = next.catch(() => {}); return next; };
 
 // The text spoken in a WAV file ('' when there's no speech). Throws if transcription isn't installed or fails.
-export function transcribe(wavFile, model) {
+// timeoutMs: how long it may run; a long call recording needs more than a voicemail.
+// segments: resolve to [{ start, end, text }] (seconds into the file) instead of plain text.
+export function transcribe(wavFile, model, timeoutMs = TIMEOUT_MS, segments = false) {
   if (!sttAvailable()) return Promise.reject(new Error('Voicemail transcription is not installed on this server.'));
   return serial(() => new Promise((resolve, reject) => {
-    const p = spawn(STT_PY, [STT, '--model', model || 'base.en', wavFile], { env: { ...process.env, HF_HUB_OFFLINE: '1' } });
+    const args = [STT, '--model', model || 'base.en', ...(segments ? ['--segments'] : []), wavFile];
+    const p = spawn(STT_PY, args, { env: { ...process.env, HF_HUB_OFFLINE: '1' } });
     // Lowest CPU priority, so Asterisk (call audio) always runs first on a small server.
     try { os.setPriority(p.pid, 19); } catch { /* not permitted here; runs at normal priority */ }
     let out = '';
     let err = '';
-    const timer = setTimeout(() => p.kill('SIGKILL'), TIMEOUT_MS);
+    const timer = setTimeout(() => p.kill('SIGKILL'), timeoutMs);
     p.stdout.on('data', (d) => { out += d; });
     p.stderr.on('data', (d) => { err += d; });
     p.on('error', (e) => { clearTimeout(timer); reject(e); });
     p.on('close', (code) => {
       clearTimeout(timer);
-      if (code === 0) resolve(out.trim());
-      else reject(new Error(`transcription failed (${code ?? 'timed out'}): ${err.trim().split('\n').pop() || 'no output'}`));
+      if (code !== 0) reject(new Error(`transcription failed (${code ?? 'timed out'}): ${err.trim().split('\n').pop() || 'no output'}`));
+      else if (!segments) resolve(out.trim());
+      else {
+        try { resolve(out.split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l))); } catch { reject(new Error('transcription output was not readable')); }
+      }
     });
   }));
 }

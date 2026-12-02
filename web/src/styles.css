@@ -113,6 +113,13 @@ h1, h2, h3 { margin: 0; font-weight: 600; }
 .t tr.vm-transcript-row td { padding-top: 0; }
 .vm-transcript { max-width: 760px; font-size: 13.5px; line-height: 1.5; color: var(--text-2); }
 .vm-transcript > .btn:first-child { margin-left: -10px; }
+/* A recorded call's transcript in turns: the caller on one side color, whoever answered on the accent. */
+.call-turns { display: flex; flex-direction: column; gap: 10px; white-space: normal; }
+.call-turn { border-left: 3px solid var(--green); padding-left: 10px; }
+.call-turn.answer { border-left-color: var(--accent); }
+.call-turn .who { display: flex; align-items: baseline; gap: 8px; font-size: 12.5px; color: var(--text); margin-bottom: 2px; }
+.call-turn .ts { background: none; border: 0; padding: 0; color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; font-variant-numeric: tabular-nums; }
+.call-turn .ts:hover { color: var(--accent); text-decoration: underline; }
 .call-btn:hover { background: var(--accent); border-color: var(--accent); color: #fff; }
 .btn.sm { height: 28px; padding: 0 10px; font-size: 12.5px; }
 .btn.icon { width: 34px; padding: 0; justify-content: center; }
@@ -154,6 +161,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); box-sha
 
 .section-title { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 22px 0 10px; font-weight: 600; }
 .section-title:first-child { margin-top: 0; }
+.section-toggle { display: inline-flex; align-items: center; gap: 4px; background: none; border: 0; padding: 0; font: inherit; color: inherit; letter-spacing: inherit; text-transform: inherit; cursor: pointer; }
+.section-toggle:hover { color: var(--text); }
 
 /* ---- tables ---- */
 .table-wrap { overflow-x: auto; }

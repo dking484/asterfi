@@ -51,6 +51,7 @@ const DEFAULT_SETTINGS = {
   },
   tts: { engine: 'kokoro', voice: 'af_heart', speed: 1 },
   stt: { enabled: true, model: 'base.en' },
+  recordings: { mode: 'keep', days: 90, maxGB: 20, nightly: { enabled: false, start: '23:00', end: '06:00' } }, // see recordings.js
   smtp: {
     host: '', port: 587, secure: false, username: '', password: '',
     fromAddress: '', fromName: 'AsterFi Phone System',

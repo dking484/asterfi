@@ -124,7 +124,7 @@ All call events share this `data` shape (the call summary):
 
 `call.ended` `status` values: `answered`, `missed` (rang users but nobody answered), `voicemail`, `busy`, `abandoned` (the caller hung up before anyone answered).
 
-Other events you can subscribe to: `voicemail.new`, `voicemail.transcribed`, `ivr.keypress`, `phone.registered`, `phone.unregistered`, `user.dnd`, `trunk.registration`. Wildcards work: `call.*` or `*`.
+Other events you can subscribe to: `voicemail.new`, `voicemail.transcribed`, `call.transcribed`, `ivr.keypress`, `phone.registered`, `phone.unregistered`, `user.dnd`, `trunk.registration`. Wildcards work: `call.*` or `*`.
 
 `voicemail.transcribed` follows `voicemail.new` once the server has turned the message into text (usually a few seconds; see Settings → General → Voicemail transcription). Its data is `{ id, mailbox, transcript }`, where `id` matches `voicemail.new`. If transcription failed, `transcript` is `null` and `error` says so; an empty string means the message had no speech.
 
@@ -140,6 +140,8 @@ To show which phones are ringing, also subscribe to `call.ringing`.
 
 ---
 
+`call.transcribed` is sent when a recorded call's transcript is ready: when someone clicks Transcribe in the call's details, through `POST /calls/:id/transcribe`, or during the overnight window (Settings → General → Call recordings). Its data is `{ id, transcript, segments }`: `id` is the call id, `transcript` the plain text (one `Name: text` line per turn), and `segments` the turns (`[{ who: "caller" | "answer", start, end, text }]`, or `null` for older recordings with both sides in one track). If transcription failed, `transcript` is `null` and `error` says so.
+
 ## 3. REST API
 
 Base URL: `https://<asterfi-host>/api/v1`
@@ -151,11 +153,15 @@ Authentication header on every request: `Authorization: Bearer afk_...`
 |---|---|
 | `GET /users` | `[{ id, extension, firstName, lastName, name, email }]` |
 | `GET /users/:extension` | One user |
-| `GET /calls` | Call history, newest first. Filters: `since`, `until` (ISO), `number` (matches from/to on the last 10 digits), `extension`, `status`, `direction`, `limit` (max 1000), `offset` |
+| `GET /calls` | Call history, newest first. Filters: `since`, `until` (ISO), `number` (matches from/to on the last 10 digits), `extension`, `status`, `direction`, `recorded=true`, `limit` (max 1000), `offset` |
 | `GET /calls/active` | Calls in progress right now |
 | `GET /calls/:id` | One call, including its step-by-step `path` |
 | `GET /voicemail?mailbox=1001` | Voicemail messages (metadata), each with `transcript` and `transcriptStatus` (`pending`, `done`, `failed`, or `null` if never transcribed) |
 | `POST /calls` | Click-to-call (section 3.2). `202` with `{ callId, extension, number }` |
+| `GET /calls/:id/recording` | The call recording as MP3 (section 3.3) |
+| `GET /calls/:id/transcript` | The transcript as JSON (section 3.3) |
+| `GET /calls/:id/transcript.pdf` | The transcript as a PDF |
+| `POST /calls/:id/transcribe` | Start transcribing a recorded call. `202` with `{ callId, status: "pending" }` |
 
 Example: every call with one customer number:
 
@@ -187,6 +193,45 @@ The reply comes back as soon as the user's phones start ringing. Its `callId` is
 | `409` | No phone is signed in as that extension, so there's nothing to ring |
 
 Only digits and a leading `+` are used from `number`, so feature codes such as `*97` can't be dialed this way.
+
+### 3.3 Call recordings and transcripts
+
+Calls through a call flow with **Record calls** turned on are recorded once someone answers. Every call from `GET /calls` and `GET /calls/:id` says whether it was:
+
+| Field | Notes |
+|---|---|
+| `recorded` | `true` if the call was recorded. The fields below appear only when it was. |
+| `recordingAvailable` | `false` once the retention setting has deleted the audio (the transcript is kept) |
+| `recordingDeletedAt` | When the audio was deleted, or `null` |
+| `recordingProtected` | `true` if the recording is protected from automatic deletion |
+| `transcriptStatus` | `none`, `pending`, `done` or `failed` |
+
+`GET /calls/:id/recording` returns the conversation as MP3. Recordings made since speaker separation was added keep each side in its own track, so `?side=caller` or `?side=answer` returns just that side (`400` for older, single-track recordings).
+
+`GET /calls/:id/transcript` returns:
+
+```json
+{
+  "callId": "1796244951.256",
+  "status": "done",
+  "text": "(860) 555-1234: Hi, I'm calling about my order.
+David King: Sure, let me pull that up.",
+  "turns": [
+    { "speaker": "caller", "name": "(860) 555-1234", "start": 0.0, "end": 2.4, "text": "Hi, I'm calling about my order." },
+    { "speaker": "answer", "name": "David King", "start": 2.9, "end": 4.6, "text": "Sure, let me pull that up." }
+  ]
+}
+```
+
+`speaker` is `caller` or `answer` (whoever answered); `start` and `end` are seconds into the recording, and are approximate. `turns` is `null` for older recordings, which have both sides in one track; `text` is then a single block. Before transcription `status` is `none`, and `text` and `turns` are `null`.
+
+`POST /calls/:id/transcribe` starts transcription on the server (one at a time, at low priority) and returns `202` right away; the `call.transcribed` webhook, or polling `GET /calls/:id/transcript` until `status` is `done`, gives the result. `409` means transcription isn't installed on this server.
+
+All four return `404` if the call wasn't recorded. `recording` and `transcribe` also return `404` once the audio has been deleted. `GET /calls/:id/transcript.pdf` returns `409` until the call has been transcribed.
+
+```bash
+curl -H "Authorization: Bearer $ASTERFI_KEY" -o call.mp3   "https://asterfi.example.com/api/v1/calls/1796244951.256/recording"
+```
 
 ---
 

@@ -25,6 +25,8 @@ import { registrationState, REASON_HELP } from '../trunkstatus.js';
 import { readdir, stat, rm } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
 import { CONTACT_QUERY } from '../directory.js';
+import { transcriptPdf, transcriptFilename } from '../transcriptpdf.js';
+import { recordingSettings, recordingUsage, cleanupRecordings, transcribeCall, recordingAudio, recordingMp3, nightlyTranscribe, inNightWindow, validTime, RECORDING_MODES } from '../recordings.js';
 import { getForward, setForward } from '../forward.js';
 import { clickToCall } from '../clicktocall.js';
 import { serviceStatus, controlService, LOG_SOURCES, readLog, followLog, cli, watchConsole, DISRUPTIVE } from '../sysadmin.js';
@@ -83,7 +85,7 @@ export default async function adminRoutes(app, { ami }) {
   const OPEN = ['/api/setup', '/api/login', '/api/setup/status', '/api/forgot', '/api/reset'];
   // What a non-admin user may call: their own account, voicemail and calls, plus a name directory.
   const USER_ROUTES = [/^GET \/api\/me$/, /^POST \/api\/logout$/, /^(GET|PUT) \/api\/my$/, /^POST \/api\/my\/(dnd|password|call)$/, /^GET \/api\/my\/dashboard$/, /^GET \/api\/my\/webphone$/,
-    /^GET \/api\/stream$/, /^GET \/api\/calls$/, /^GET \/api\/calls\/[\d.]+\/recording$/, /^(GET|POST) \/api\/contacts$/, /^GET \/api\/contact-fields$/, /^(PUT|DELETE) \/api\/contacts\/\d+$/, /^GET \/api\/users$/, /^GET \/api\/groups$/, /^GET \/api\/presence$/,
+    /^GET \/api\/stream$/, /^GET \/api\/calls$/, /^GET \/api\/calls\/[\d.]+\/(recording|transcript|transcript\.pdf)$/, /^POST \/api\/calls\/[\d.]+\/transcribe$/, /^(GET|POST) \/api\/contacts$/, /^GET \/api\/contact-fields$/, /^(PUT|DELETE) \/api\/contacts\/\d+$/, /^GET \/api\/users$/, /^GET \/api\/groups$/, /^GET \/api\/presence$/,
     /^(GET|POST|DELETE) \/api\/voicemail(\/|$)/];
   app.addHook('preHandler', async (req) => {
     const path = req.url.split('?')[0];
@@ -918,15 +920,88 @@ export default async function adminRoutes(app, { ami }) {
   });
 
   // A call flow's recording of the conversation, as MP3. Users only hear calls they were part of.
-  app.get('/api/calls/:id/recording', async (req, reply) => {
+  // The call and its recording: { split: { in, out } } for one saved as two sides (caller in, our side out),
+  // or { mixed } for one recorded before that. 404 when there's none or this user wasn't part of the call.
+  // needAudio=false also returns a call whose audio is gone (deleted by retention), as just { c }.
+  const recordedCall = async (req, needAudio = true) => {
     const c = await one('SELECT * FROM calls WHERE id=$1', [String(req.params.id)]);
     const x = req.user.extension;
     if (!c || (!req.isAdmin && ![c.answered_by, c.from_num, c.to_num].includes(x) && !(c.missed_exts || []).includes(x))) throw notFound();
-    const file = (c.path || []).find((s) => s.step === 'recording')?.file;
-    if (!/^[\d.]+$/.test(file || '')) throw notFound();
-    const wav = `${RECORDINGS}/${file}.wav`;
-    if (!(await stat(wav).catch(() => null))?.size) throw notFound();
-    reply.type('audio/mpeg').header('cache-control', 'private, max-age=3600').send(await transcode(wav));
+    if (!(c.path || []).some((s) => s.step === 'recording')) throw notFound();
+    const audio = await recordingAudio(c);
+    if (audio.split || audio.mixed) return { c, ...audio };
+    if (!needAudio) return { c };
+    throw notFound();
+  };
+  app.get('/api/calls/:id/recording', async (req, reply) => {
+    const r = await recordedCall(req);
+    reply.type('audio/mpeg').header('cache-control', 'private, max-age=3600').send(await recordingMp3(r));
+  });
+  // The transcript as a PDF download.
+  app.get('/api/calls/:id/transcript.pdf', async (req, reply) => {
+    const { c } = await recordedCall(req, false);
+    if (c.transcript_status !== 'done') throw bad("This call hasn't been transcribed yet.");
+    reply.type('application/pdf').header('content-disposition', `attachment; filename="${transcriptFilename(c)}"`).send(await transcriptPdf(c));
+  });
+  // The recording's state for the call drawer: transcript, protection, and whether the audio is still here.
+  app.get('/api/calls/:id/transcript', async (req) => {
+    const { c, split, mixed } = await recordedCall(req, false);
+    return {
+      transcript: c.transcript, segments: c.transcript_segments, status: c.transcript_status, speakers: !!split,
+      available: (await sttSettings()).available, audio: !!(split || mixed),
+      protected: c.recording_protected, deletedAt: c.recording_deleted_at,
+    };
+  });
+  // Protect a recording from automatic deletion (admins only), or remove the protection.
+  app.post('/api/calls/:id/protect', async (req) => {
+    const { c, split, mixed } = await recordedCall(req, false);
+    if (!split && !mixed) throw bad('This recording has already been deleted.');
+    const on = !!req.body?.protected;
+    await q('UPDATE calls SET recording_protected=$2 WHERE id=$1', [c.id, on]);
+    return { protected: on };
+  });
+
+  // --- call recording retention ---------------------------------------------
+  app.get('/api/settings/recordings', async () => ({ ...(await recordingSettings()), ...(await recordingUsage()) }));
+  app.put('/api/settings/recordings', async (req) => {
+    const b = req.body || {};
+    if (!RECORDING_MODES.includes(b.mode)) throw bad('Choose how long to keep recordings.');
+    const next = { ...(await recordingSettings()), mode: b.mode };
+    if (b.mode === 'days') {
+      const d = Number(b.days);
+      if (!Number.isInteger(d) || d < 1 || d > 3650) throw bad('Enter a number of days from 1 to 3650.');
+      next.days = d;
+    }
+    if (b.mode === 'size') {
+      const g = Number(b.maxGB);
+      if (!(g >= 0.1) || g > 100000) throw bad('Enter the space to allow, in GB (at least 0.1).');
+      next.maxGB = Math.round(g * 10) / 10;
+    }
+    await setSetting('recordings', next);
+    const r = await cleanupRecordings();
+    return { ...next, deleted: r.deleted };
+  });
+  // Overnight transcription: every recording nobody transcribed gets transcribed between start and end.
+  app.put('/api/settings/recordings/nightly', async (req) => {
+    const b = req.body || {};
+    if (!validTime(b.start) || !validTime(b.end)) throw bad('Enter the start and end times as HH:MM.');
+    if (b.start === b.end) throw bad('The start and end times must be different.');
+    const cur = await recordingSettings();
+    const nightly = { enabled: !!b.enabled, start: b.start, end: b.end };
+    await setSetting('recordings', { ...cur, nightly });
+    // If the window is already open, start now rather than at the next 5-minute check.
+    if (nightly.enabled && await inNightWindow(nightly)) nightlyTranscribe().catch(() => {});
+    return { nightly };
+  });
+  // Transcribe now, on request (otherwise only in the overnight window, if that's turned on). Runs in the
+  // background, one at a time (shared with voicemail); call.transcribed says when it's done.
+  app.post('/api/calls/:id/transcribe', async (req) => {
+    const { c, split, mixed } = await recordedCall(req);
+    if (!(await sttSettings()).available) throw new HttpError(409, 'Transcription is not installed on this server.');
+    if (c.transcript_status === 'pending') return { status: 'pending' };
+    await q(`UPDATE calls SET transcript_status='pending' WHERE id=$1`, [c.id]);
+    transcribeCall(c, { split, mixed }).catch(() => {});
+    return { status: 'pending' };
   });
 
   // --- contacts: a private list per user ------------------------------------

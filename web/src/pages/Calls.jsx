@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Phone, PhoneIncoming, PhoneOutgoing, PhoneMissed, ArrowLeftRight, Voicemail, Search, History, ChevronLeft, ChevronRight, Disc } from 'lucide-react';
+import { Phone, PhoneIncoming, PhoneOutgoing, PhoneMissed, ArrowLeftRight, Voicemail, Search, History, ChevronLeft, ChevronRight, ChevronDown, ChevronUp, Disc, FileText, ShieldCheck, Download } from 'lucide-react';
 import { api, formatNumber, fmtDuration, fmtWhen, fullName } from '../api.js';
-import { useLiveEvents, Empty, Seg, Drawer } from '../components/ui.jsx';
+import { useLiveEvents, useToast, Empty, Seg, Drawer, Toggle } from '../components/ui.jsx';
 import { useDirectory } from '../components/Destination.jsx';
 import { useContactLookup, contactName, dialNumber } from './Contacts.jsx';
 
@@ -178,14 +178,17 @@ export function CallTable({ rows, me }) {
             <td><FromCell c={c} dir={dir} findContact={findContact} call={party === c.from_num} /></td>
             <td><ToCell c={c} dir={dir} findContact={findContact} call={party === c.to_num && party !== c.from_num} /></td>
             <td><AnsweredCell c={c} dir={dir} /></td>
-            <td style={{ whiteSpace: 'nowrap' }}><StatusBadge status={c.status} />{isRecorded(c) && <Disc size={13} color="var(--red)" style={{ verticalAlign: -2, marginLeft: 6 }} aria-label="Recorded" />}</td>
+            <td style={{ whiteSpace: 'nowrap' }}><StatusBadge status={c.status} />{isRecorded(c) && (c.recording_deleted_at
+              ? <Disc size={13} color="var(--muted)" style={{ verticalAlign: -2, marginLeft: 6 }} aria-label="Recording deleted"><title>Recording deleted</title></Disc>
+              : <Disc size={13} color="var(--red)" style={{ verticalAlign: -2, marginLeft: 6 }} aria-label="Recorded"><title>Recorded</title></Disc>)}
+              {isRecorded(c) && c.recording_protected && !c.recording_deleted_at && <ShieldCheck size={13} color="var(--muted)" style={{ verticalAlign: -2, marginLeft: 4 }} aria-label="Recording protected"><title>Recording protected</title></ShieldCheck>}</td>
             <td className="muted" style={{ whiteSpace: 'nowrap' }}>{fmtWhen(c.started_at)}</td>
             <td className="num muted actions">{c.status === 'answered' ? fmtDuration(c.talk_seconds) : fmtDuration(c.duration)}</td>
           </tr>
           );
         })}</tbody>
       </table></div>
-      {detail && <CallDetail c={detail} dir={dir} party={otherParty(detail, me?.extension)} onClose={() => setDetail(null)} />}
+      {detail && <CallDetail c={detail} dir={dir} isAdmin={me?.role === 'admin'} party={otherParty(detail, me?.extension)} onClose={() => setDetail(null)} />}
     </>
   );
 }
@@ -207,7 +210,61 @@ const STEP = {
   'click-to-call': (s, dir) => `Click-to-call: rang ${partyLabel(s.extension, dir)} first, then dialed ${formatNumber(s.number)}`,
 };
 
-function CallDetail({ c, dir, party, onClose }) {
+// The call's recording, and its transcript if someone asked for one. Transcribing only ever starts from the
+// button: it keeps the server's CPU busy for a while on a long call.
+function Recording({ c, dir, isAdmin }) {
+  const base = `/api/calls/${encodeURIComponent(c.id)}`;
+  const toast = useToast();
+  const audio = useRef(null);
+  const seek = (sec) => { const a = audio.current; if (!a) return; a.currentTime = sec; a.play().catch(() => {}); };
+  const findContact = useContactLookup();
+  const [open, setOpen] = useState(true);
+  // The caller by number (or contact name and number), not the caller ID name, which is often a flow's tag ("Service:").
+  const names = { caller: partyLabel(c.from_num, dir, findContact), answer: answeredParty(c, dir)?.name || 'Answered' };
+  const [t, setT] = useState(null); // { transcript, status, available }; null while loading or no recording file
+  const load = useCallback(() => { api.get(`${base}/transcript`).then(setT).catch(() => setT(null)); }, [base]);
+  useEffect(load, [load]);
+  useLiveEvents(load, ['call.transcribed']);
+  const start = async () => {
+    try { setT(await api.post(`${base}/transcribe`).then((r) => ({ ...t, ...r }))); } catch (e) { toast(e.message, 'error'); }
+  };
+  const protect = async (on) => {
+    try { const r = await api.post(`${base}/protect`, { protected: on }); setT({ ...t, ...r }); toast(on ? 'Recording protected' : 'Protection removed'); } catch (e) { toast(e.message, 'error'); }
+  };
+  const gone = t && !t.audio; // deleted by the retention setting; the transcript (if any) stays
+  return (
+    <>
+      <div className="section-title">Recording</div>
+      {gone
+        ? <div className="muted small" style={{ marginBottom: 6 }}>The recording was deleted{t.deletedAt ? ` ${fmtWhen(t.deletedAt)}` : ''} by the call recording retention setting.</div>
+        : <audio ref={audio} controls preload="none" src={`${base}/recording`} style={{ width: '100%', marginBottom: 6 }} />}
+      {t && !gone && (isAdmin
+        ? <Toggle title="Protect recording" checked={!!t.protected} onChange={protect} />
+        : t.protected && <div className="muted small" style={{ marginBottom: 6 }}><ShieldCheck size={13} style={{ verticalAlign: -2, marginRight: 4 }} />Protected from automatic deletion</div>)}
+      {t && (t.status || (t.available && !gone)) && <>
+        <div className="section-title" style={{ display: 'flex', alignItems: 'center' }}>
+          {t.status === 'done'
+            ? <button type="button" className="section-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>Transcript{open ? <ChevronUp size={14} /> : <ChevronDown size={14} />}</button>
+            : 'Transcript'}
+          {t.status === 'done' && <a className="btn sm ghost" style={{ marginLeft: 'auto', textTransform: 'none', letterSpacing: 0 }} href={`${base}/transcript.pdf`} download><Download size={13} />PDF</a>}
+        </div>
+        {(open || t.status !== 'done') && <div className="vm-transcript" style={{ whiteSpace: 'pre-wrap' }}>
+          {t.status === 'pending' ? <span className="muted">Transcribing… a long call can take a few minutes.</span>
+            : t.status === 'done' && t.segments?.length ? <div className="call-turns">{t.segments.map((s, i) => (
+              <div key={i} className={`call-turn ${s.who}`}>
+                <div className="who"><b>{names[s.who]}</b>{gone ? <span className="ts">{fmtDuration(s.start)}</span> : <button type="button" className="ts" title="Play from here" onClick={() => seek(s.start)}>{fmtDuration(s.start)}</button>}</div>
+                <div>{s.text}</div>
+              </div>))}</div>
+            : t.status === 'done' ? (t.transcript || <span className="muted">No speech in this recording.</span>)
+            : <>{t.status === 'failed' && <span className="muted">Couldn't transcribe this call. </span>}
+              {t.available && !gone && <button type="button" className="btn sm" style={{ marginLeft: 0 }} onClick={start}><FileText size={13} />{t.status === 'failed' ? 'Try again' : 'Transcribe'}</button>}</>}
+        </div>}
+      </>}
+    </>
+  );
+}
+
+function CallDetail({ c, dir, isAdmin, party, onClose }) {
   const t0 = new Date(c.started_at).getTime();
   return (
     <Drawer title="Call details" onClose={onClose}>
@@ -221,8 +278,7 @@ function CallDetail({ c, dir, party, onClose }) {
         <div><div className="muted small">Talk time</div>{fmtDuration(c.talk_seconds)}</div>
         <div><div className="muted small">Total</div>{fmtDuration(c.duration)}</div>
       </div>
-      {isRecorded(c) && <><div className="section-title">Recording</div>
-        <audio controls preload="none" src={`/api/calls/${encodeURIComponent(c.id)}/recording`} style={{ width: '100%', marginBottom: 6 }} /></>}
+      {isRecorded(c) && <Recording c={c} dir={dir} isAdmin={isAdmin} />}
       <div className="section-title">Timeline</div>
       <div className="order-list">
         <div className="order-item"><span className="muted small num" style={{ width: 44 }}>0:00</span><span className="n">Call started · {fmtWhen(c.started_at)}</span></div>

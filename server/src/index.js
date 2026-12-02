@@ -21,9 +21,13 @@ import { annotate as annotateCompat } from './compat.js';
 import v1Routes from './routes/v1.js';
 import phonebookRoutes from './routes/phonebook.js';
 import { initConsole } from './sysadmin.js';
+import { startRecordingCleanup } from './recordings.js';
 
 await migrate();
 invalidateUserCache();
+// A call transcription that was running when the service stopped never finishes; offer Transcribe again.
+await q(`UPDATE calls SET transcript_status='failed' WHERE transcript_status='pending'`).catch(() => {});
+startRecordingCleanup();
 
 const ami = new Ami(config.ami);
 ami.on('log', (m) => console.warn(m));
