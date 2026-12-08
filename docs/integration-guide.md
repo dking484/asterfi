@@ -126,7 +126,7 @@ All call events share this `data` shape (the call summary):
 
 Other events you can subscribe to: `voicemail.new`, `voicemail.transcribed`, `call.transcribed`, `ivr.keypress`, `phone.registered`, `phone.unregistered`, `user.dnd`, `trunk.registration`. Wildcards work: `call.*` or `*`.
 
-`voicemail.transcribed` follows `voicemail.new` once the server has turned the message into text (usually a few seconds; see Settings → General → Voicemail transcription). Its data is `{ id, mailbox, transcript }`, where `id` matches `voicemail.new`. If transcription failed, `transcript` is `null` and `error` says so; an empty string means the message had no speech.
+`voicemail.transcribed` follows `voicemail.new` once the server has turned the message into text (usually a few seconds; see Settings → General → Transcription). Its data is `{ id, mailbox, transcript }`, where `id` matches `voicemail.new`. If transcription failed, `transcript` is `null` and `error` says so; an empty string means the message had no speech.
 
 ### 2.5 Example: an inbound call "screen pop"
 

@@ -212,7 +212,7 @@ function VoiceSettings() {
   );
 }
 
-// ---------------------------------------------------------------- voicemail transcription
+// ---------------------------------------------------------------- transcription (voicemail and call recordings)
 function TranscriptionSettings() {
   const { data, reload } = useData('/api/settings/stt');
   const toast = useToast();
@@ -222,12 +222,12 @@ function TranscriptionSettings() {
   };
   return (
     <div className="card" style={{ marginTop: 16 }}>
-      <div className="card-head"><h2>Voicemail transcription</h2></div>
+      <div className="card-head"><h2>Transcription</h2></div>
       <div className="card-body">
-        <p className="muted small" style={{ marginTop: 0 }}>New voicemails are turned into text on this server (no cloud service) and shown on the Voicemail page and in voicemail emails.</p>
+        <p className="muted small" style={{ marginTop: 0 }}>Voicemails and recorded calls are turned into text on this server (no cloud service). Voicemail transcripts show on the Voicemail page and in voicemail emails; call transcripts show in Call History.</p>
         {!data.available && <div className="alert warn">Transcription isn't installed on this server. Run the installer again (without SKIP_STT=1) to add it.</div>}
         <Toggle title="Transcribe new voicemails" description="Emails wait up to 90 seconds for the text, so they arrive a few seconds later than before." checked={data.enabled} onChange={(v) => save({ enabled: v })} />
-        <Field label="Model" hint="Small makes fewer mistakes with names and numbers but takes about three times as long.">
+        <Field label="Model" hint="Used for both voicemails and call recordings. Small makes fewer mistakes with names and numbers but takes about three times as long, which adds up on long calls.">
           <select value={data.model} disabled={!data.available} onChange={(e) => save({ model: e.target.value })}>
             {data.models.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
           </select>
@@ -312,7 +312,7 @@ function TranscriptionStyle({ data, onSaved }) {
     <>
       <div className="section-title">Transcription style</div>
       <Seg value={v} onChange={setV} options={STYLES} />
-      <p className="muted small">{STYLES.find((s) => s.value === v)?.help} Applies to calls recorded from now on; earlier recordings keep the style they were made with.</p>
+      <p className="muted small">{STYLES.find((s) => s.value === v)?.help} Applies to calls recorded from now on; earlier recordings keep the style they were made with. The speech model is chosen under Transcription.</p>
       <button className="btn primary" disabled={v === data.transcription} onClick={save}>Save</button>
     </>
   );
