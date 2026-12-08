@@ -273,7 +273,6 @@ function informTls() {
 // ---------------------------------------------------------------- inform
 function startInform() {
   const onRequest = (req, res) => {
-    console.error(`unifi REQ ${req.socket.remoteAddress?.replace(/^::ffff:/, '')} ${req.method} ${req.url} up=${req.headers.upgrade || '-'}`);
     // Modern Talk phones (okhttp) open a WebSocket to /device/inform; classic gear POSTs a binary inform.
     if (!/\/inform\b/.test(req.url)) { res.writeHead(404).end(); return; }
     if (req.method !== 'POST') { res.writeHead(200, { 'content-type': 'application/json' }).end('{}'); return; }
@@ -291,25 +290,17 @@ function startInform() {
   const httpsSrv = tls && https.createServer(tls, onRequest);
   httpsSrv?.on('tlsClientError', (e) => console.error('unifi inform tls', e.message));
 
-  // Modern Talk phones (okhttp) connect to /device/inform as a WebSocket and expect the Talk provisioning
-  // protocol over it. For now we accept the socket and log every frame to learn that protocol.
-  // Capture mode: refuse the WebSocket (like a UniFi console does) so the phone falls back to a binary inform.
-  const refuseWs = process.env.ASTERFI_WS_REFUSE === '1';
+  // Modern Talk phones (okhttp) connect to /device/inform as a WebSocket and speak the Talk provisioning
+  // protocol over it (talkws.js).
   const wss = new WebSocketServer({ noServer: true });
   const onUpgrade = (req, socket, head) => {
     if (!/\/inform\b/.test(req.url || '')) { socket.destroy(); return; }
-    if (refuseWs) {
-      console.error(`unifi REFUSE-WS ${req.socket.remoteAddress?.replace(/^::ffff:/, '')} ${req.url}`);
-      const body = 'Cannot GET /device/inform';
-      socket.write(`HTTP/1.1 404 Not Found\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`);
-      socket.destroy();
-      return;
-    }
     wss.handleUpgrade(req, socket, head, (ws) => {
       const ip = req.socket.remoteAddress?.replace(/^::ffff:/, '');
-      console.error(`unifi ws OPEN ${ip} ${req.url}`);
+      // Every frame is kept in a small rolling capture on disk (for troubleshooting a phone); only errors and
+      // provisioning go to the service log.
       const log = (kind, obj) => {
-        console.error(`unifi ${kind} ${ip} ${JSON.stringify(obj).slice(0, 300)}`);
+        if (/error|provisioned/.test(kind)) console.error(`unifi ${kind} ${ip} ${JSON.stringify(obj).slice(0, 300)}`);
         saveCapture(`ws-${ip}`, { at: new Date().toISOString(), kind, ...obj }).catch(() => {});
       };
       log('ws-open', { url: req.url, headers: req.headers });
