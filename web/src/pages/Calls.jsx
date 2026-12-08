@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Phone, PhoneIncoming, PhoneOutgoing, PhoneMissed, ArrowLeftRight, Voicemail, Search, History, ChevronLeft, ChevronRight, ChevronDown, ChevronUp, Disc, FileText, ShieldCheck, Download } from 'lucide-react';
+import { Phone, PhoneIncoming, PhoneOutgoing, PhoneMissed, ArrowLeftRight, Voicemail, Search, History, ChevronLeft, ChevronRight, ChevronDown, ChevronUp, FileText, ShieldCheck, Download } from 'lucide-react';
 import { api, formatNumber, fmtDuration, fmtWhen, fullName } from '../api.js';
 import { useLiveEvents, useToast, Empty, Seg, Drawer, Toggle } from '../components/ui.jsx';
 import { useDirectory } from '../components/Destination.jsx';
@@ -14,6 +14,17 @@ export function partyLabel(num, dir, findContact) {
   const c = findContact?.(num);
   if (c) return `${contactName(c)} · ${formatNumber(num)}`;
   return formatNumber(num);
+}
+
+// A small circled letter beside a call's result: R for recorded, T for transcribed.
+const LETTERS = { R: 'M9.5 17V7H13a2.75 2.75 0 0 1 0 5.5H9.5M12.5 12.5 15.5 17', T: 'M8 8h8M12 8v9' };
+function LetterMark({ letter, color, label }) {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"
+      role="img" aria-label={label} style={{ verticalAlign: -2, marginLeft: 5 }}>
+      <title>{label}</title><circle cx="12" cy="12" r="10.5" /><path d={LETTERS[letter]} />
+    </svg>
+  );
 }
 
 // Who the call was meant for: the group or person it was first sent to ("Service", "David King"),
@@ -132,7 +143,7 @@ export default function Calls({ me, isAdmin = false }) {
     api.get(`/api/calls?${p}`).then((r) => { if (n === latest.current) setData(r); }).catch(() => {});
   }, [filter, direction, search, page, scope, isAdmin]);
   useEffect(() => { const t = setTimeout(load, search ? 250 : 0); return () => clearTimeout(t); }, [load]);
-  useLiveEvents(load, ['call.ended']);
+  useLiveEvents(load, ['call.ended', 'call.transcribed']);
   useEffect(() => setPage(0), [filter, direction, search, scope]);
 
   const pages = data ? Math.ceil(data.total / PAGE) : 0;
@@ -179,8 +190,9 @@ export function CallTable({ rows, me }) {
             <td><ToCell c={c} dir={dir} findContact={findContact} call={party === c.to_num && party !== c.from_num} /></td>
             <td><AnsweredCell c={c} dir={dir} /></td>
             <td style={{ whiteSpace: 'nowrap' }}><StatusBadge status={c.status} />{isRecorded(c) && (c.recording_deleted_at
-              ? <Disc size={13} color="var(--muted)" style={{ verticalAlign: -2, marginLeft: 6 }} aria-label="Recording deleted"><title>Recording deleted</title></Disc>
-              : <Disc size={13} color="var(--red)" style={{ verticalAlign: -2, marginLeft: 6 }} aria-label="Recorded"><title>Recorded</title></Disc>)}
+              ? <LetterMark letter="R" color="var(--muted)" label="Recording deleted" />
+              : <LetterMark letter="R" color="var(--red)" label="Recorded" />)}
+              {c.transcript_status === 'done' && c.transcript && <LetterMark letter="T" color="var(--accent)" label="Transcribed" />}
               {isRecorded(c) && c.recording_protected && !c.recording_deleted_at && <ShieldCheck size={13} color="var(--muted)" style={{ verticalAlign: -2, marginLeft: 4 }} aria-label="Recording protected"><title>Recording protected</title></ShieldCheck>}</td>
             <td className="muted" style={{ whiteSpace: 'nowrap' }}>{fmtWhen(c.started_at)}</td>
             <td className="num muted actions">{c.status === 'answered' ? fmtDuration(c.talk_seconds) : fmtDuration(c.duration)}</td>
@@ -216,6 +228,8 @@ function Recording({ c, dir, isAdmin }) {
   const base = `/api/calls/${encodeURIComponent(c.id)}`;
   const toast = useToast();
   const audio = useRef(null);
+  // Turn times are shown on the call's clock, like the timeline; the recording starts at the answer, so seeking
+  // uses the time into the recording.
   const seek = (sec) => { const a = audio.current; if (!a) return; a.currentTime = sec; a.play().catch(() => {}); };
   const findContact = useContactLookup();
   const [open, setOpen] = useState(true);
@@ -252,7 +266,7 @@ function Recording({ c, dir, isAdmin }) {
           {t.status === 'pending' ? <span className="muted">Transcribing… a long call can take a few minutes.</span>
             : t.status === 'done' && t.segments?.length ? <div className="call-turns">{t.segments.map((s, i) => (
               <div key={i} className={`call-turn ${s.who}`}>
-                <div className="who"><b>{names[s.who]}</b>{gone ? <span className="ts">{fmtDuration(s.start)}</span> : <button type="button" className="ts" title="Play from here" onClick={() => seek(s.start)}>{fmtDuration(s.start)}</button>}</div>
+                <div className="who"><b>{names[s.who]}</b>{gone ? <span className="ts">{fmtDuration(s.start + (t.offset || 0))}</span> : <button type="button" className="ts" title="Play from here" onClick={() => seek(s.start)}>{fmtDuration(s.start + (t.offset || 0))}</button>}</div>
                 <div>{s.text}</div>
               </div>))}</div>
             : t.status === 'done' ? (t.transcript || <span className="muted">No speech in this recording.</span>)

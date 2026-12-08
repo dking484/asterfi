@@ -26,7 +26,7 @@ import { readdir, stat, rm } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
 import { CONTACT_QUERY } from '../directory.js';
 import { transcriptPdf, transcriptFilename } from '../transcriptpdf.js';
-import { recordingSettings, recordingUsage, cleanupRecordings, transcribeCall, recordingAudio, recordingMp3, nightlyTranscribe, inNightWindow, validTime, RECORDING_MODES } from '../recordings.js';
+import { recordingSettings, recordingUsage, cleanupRecordings, transcribeCall, recordingAudio, recordingMp3, recordingOffset, audioPresent, twoSided, nightlyTranscribe, inNightWindow, validTime, RECORDING_MODES, TRANSCRIPTION_STYLES } from '../recordings.js';
 import { getForward, setForward } from '../forward.js';
 import { clickToCall } from '../clicktocall.js';
 import { serviceStatus, controlService, LOG_SOURCES, readLog, followLog, cli, watchConsole, DISRUPTIVE } from '../sysadmin.js';
@@ -920,8 +920,8 @@ export default async function adminRoutes(app, { ami }) {
   });
 
   // A call flow's recording of the conversation, as MP3. Users only hear calls they were part of.
-  // The call and its recording: { split: { in, out } } for one saved as two sides (caller in, our side out),
-  // or { mixed } for one recorded before that. 404 when there's none or this user wasn't part of the call.
+  // The call and its recording files (recordingAudio: { split }, { stereo } or { mixed }). 404 when there's
+  // none or this user wasn't part of the call.
   // needAudio=false also returns a call whose audio is gone (deleted by retention), as just { c }.
   const recordedCall = async (req, needAudio = true) => {
     const c = await one('SELECT * FROM calls WHERE id=$1', [String(req.params.id)]);
@@ -929,13 +929,13 @@ export default async function adminRoutes(app, { ami }) {
     if (!c || (!req.isAdmin && ![c.answered_by, c.from_num, c.to_num].includes(x) && !(c.missed_exts || []).includes(x))) throw notFound();
     if (!(c.path || []).some((s) => s.step === 'recording')) throw notFound();
     const audio = await recordingAudio(c);
-    if (audio.split || audio.mixed) return { c, ...audio };
+    if (audioPresent(audio)) return { c, audio };
     if (!needAudio) return { c };
     throw notFound();
   };
   app.get('/api/calls/:id/recording', async (req, reply) => {
     const r = await recordedCall(req);
-    reply.type('audio/mpeg').header('cache-control', 'private, max-age=3600').send(await recordingMp3(r));
+    reply.type('audio/mpeg').header('cache-control', 'private, max-age=3600').send(await recordingMp3(r.audio));
   });
   // The transcript as a PDF download.
   app.get('/api/calls/:id/transcript.pdf', async (req, reply) => {
@@ -945,17 +945,17 @@ export default async function adminRoutes(app, { ami }) {
   });
   // The recording's state for the call drawer: transcript, protection, and whether the audio is still here.
   app.get('/api/calls/:id/transcript', async (req) => {
-    const { c, split, mixed } = await recordedCall(req, false);
+    const { c, audio } = await recordedCall(req, false);
     return {
-      transcript: c.transcript, segments: c.transcript_segments, status: c.transcript_status, speakers: !!split,
-      available: (await sttSettings()).available, audio: !!(split || mixed),
+      transcript: c.transcript, segments: c.transcript_segments, status: c.transcript_status, speakers: twoSided(audio), offset: recordingOffset(c),
+      available: (await sttSettings()).available, audio: audioPresent(audio),
       protected: c.recording_protected, deletedAt: c.recording_deleted_at,
     };
   });
   // Protect a recording from automatic deletion (admins only), or remove the protection.
   app.post('/api/calls/:id/protect', async (req) => {
-    const { c, split, mixed } = await recordedCall(req, false);
-    if (!split && !mixed) throw bad('This recording has already been deleted.');
+    const { c, audio } = await recordedCall(req, false);
+    if (!audioPresent(audio)) throw bad('This recording has already been deleted.');
     const on = !!req.body?.protected;
     await q('UPDATE calls SET recording_protected=$2 WHERE id=$1', [c.id, on]);
     return { protected: on };
@@ -981,6 +981,15 @@ export default async function adminRoutes(app, { ami }) {
     const r = await cleanupRecordings();
     return { ...next, deleted: r.deleted };
   });
+  // Transcription style: simple records each call as one mixed track; detailed records each side separately so
+  // transcripts can say who said what. Changes how calls flows record, so the dialplan is regenerated.
+  app.put('/api/settings/recordings/transcription', async (req) => {
+    const transcription = req.body?.transcription;
+    if (!TRANSCRIPTION_STYLES.includes(transcription)) throw bad('Choose Simple or Detailed.');
+    await setSetting('recordings', { ...(await recordingSettings()), transcription });
+    await scheduleApply();
+    return { transcription };
+  });
   // Overnight transcription: every recording nobody transcribed gets transcribed between start and end.
   app.put('/api/settings/recordings/nightly', async (req) => {
     const b = req.body || {};
@@ -996,11 +1005,11 @@ export default async function adminRoutes(app, { ami }) {
   // Transcribe now, on request (otherwise only in the overnight window, if that's turned on). Runs in the
   // background, one at a time (shared with voicemail); call.transcribed says when it's done.
   app.post('/api/calls/:id/transcribe', async (req) => {
-    const { c, split, mixed } = await recordedCall(req);
+    const { c, audio } = await recordedCall(req);
     if (!(await sttSettings()).available) throw new HttpError(409, 'Transcription is not installed on this server.');
     if (c.transcript_status === 'pending') return { status: 'pending' };
     await q(`UPDATE calls SET transcript_status='pending' WHERE id=$1`, [c.id]);
-    transcribeCall(c, { split, mixed }).catch(() => {});
+    transcribeCall(c).catch(() => {});
     return { status: 'pending' };
   });
 
@@ -1220,8 +1229,12 @@ export default async function adminRoutes(app, { ami }) {
 
   // --- webhooks ---------------------------------------------------------
   app.get('/api/webhooks/events', async () => EVENT_TYPES);
+  // failed: deliveries that gave up in the last 24 hours, so the list shows a current problem, not old ones
+  // (each delivery's history stays in the webhook's Deliveries tab).
   app.get('/api/webhooks', async () => q(`SELECT w.*,
-      (SELECT count(*) FROM webhook_deliveries d WHERE d.webhook_id=w.id AND d.status='failed')::int failed,
+      (SELECT count(*) FROM webhook_deliveries d WHERE d.webhook_id=w.id AND d.status='failed'
+        AND d.created_at > now() - interval '24 hours')::int failed,
+      (SELECT count(*) FROM webhook_deliveries d WHERE d.webhook_id=w.id AND d.status='failed')::int failed_total,
       (SELECT max(created_at) FROM webhook_deliveries d WHERE d.webhook_id=w.id) last_delivery
     FROM webhooks w ORDER BY id`));
   function cleanHook(b) {
@@ -1241,6 +1254,11 @@ export default async function adminRoutes(app, { ami }) {
   app.post('/api/webhooks/:id/test', async (req) => sendTest(req.params.id));
   app.get('/api/webhooks/:id/deliveries', async (req) =>
     q('SELECT * FROM webhook_deliveries WHERE webhook_id=$1 ORDER BY id DESC LIMIT 100', [req.params.id]));
+  // Clear a webhook's failed deliveries (after fixing whatever made them fail); the rest of the log stays.
+  app.delete('/api/webhooks/:id/deliveries/failed', async (req) => {
+    const r = await q(`DELETE FROM webhook_deliveries WHERE webhook_id=$1 AND status='failed' RETURNING id`, [req.params.id]);
+    return { deleted: r.length };
+  });
   app.post('/api/deliveries/:id/redeliver', async (req) => { await redeliver(req.params.id); return { ok: true }; });
 
   // --- API keys -------------------------------------------------------

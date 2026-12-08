@@ -8,16 +8,19 @@
 //
 // Transcripts: made when someone clicks Transcribe, and (if turned on) for every recording still without one
 // during an overnight window (nightly.start to nightly.end, PBX time), when nobody's calling.
-import { readdir, stat, unlink, statfs } from 'node:fs/promises';
+import { readdir, stat, unlink, statfs, rename, mkdtemp, rm } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
+import os from 'node:os';
+import { join } from 'node:path';
 import { q, one, getSetting, setSetting, pbxTimeZone } from './db.js';
 import { RECORDINGS } from './asterisk/ivr.js';
 import { transcribe, sttSettings, sttAvailable } from './stt.js';
-import { publish } from './events.js';
+import { publish, bus } from './events.js';
 import { formatNumber } from './notify/email.js';
 import { activeCalls } from './calltracker.js';
 
 export const RECORDING_MODES = ['keep', 'days', 'size'];
+export const TRANSCRIPTION_STYLES = ['simple', 'detailed'];
 const GB = 1024 ** 3;
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
 
@@ -28,29 +31,40 @@ export async function recordingSettings() {
     mode: RECORDING_MODES.includes(s.mode) ? s.mode : 'keep',
     days: Math.max(1, Math.round(Number(s.days) || 90)),
     maxGB: Math.max(0.1, Number(s.maxGB) || 20),
+    // simple: one mixed track, transcribed as one block of text. detailed: each side recorded on its own, so
+    // transcripts are split by speaker; twice the space until transcribed.
+    transcription: TRANSCRIPTION_STYLES.includes(s.transcription) ? s.transcription : 'detailed',
     nightly: { enabled: !!n.enabled, start: HHMM.test(n.start) ? n.start : '23:00', end: HHMM.test(n.end) ? n.end : '06:00' },
   };
 }
 export const validTime = (t) => HHMM.test(String(t || ''));
 
 // ---- transcripts ------------------------------------------------------------------------------------
-// A call's recording files: { split: { in, out } } (caller in, our side out), { mixed } (older recordings),
-// or {} when the audio is gone.
+// A call's recording files:
+//   { split: { in, out } }  two WAVs, caller in, our side out, as Asterisk records them (detailed transcription)
+//   { stereo }              one MP3 with the caller on the left and our side on the right: a split recording
+//                           once it's transcribed (combineRecording), about an eighth of the two WAVs
+//   { mixed }               one track with both sides: a WAV as Asterisk records it (simple transcription, and
+//                           recordings from before 0.2.0), then a -mixed.mp3 a minute after the call
+//   {}                      the audio is gone
 const hasAudio = async (f) => !!(await stat(f).catch(() => null))?.size;
 export async function recordingAudio(c) {
   const file = recordingFile(c.path);
   if (!/^[\d.]+$/.test(file || '')) return {};
   const base = `${RECORDINGS}/${file}`;
   if (await hasAudio(`${base}-in.wav`) && await hasAudio(`${base}-out.wav`)) return { split: { in: `${base}-in.wav`, out: `${base}-out.wav` } };
+  if (await hasAudio(`${base}.mp3`)) return { stereo: `${base}.mp3` };
   if (await hasAudio(`${base}.wav`)) return { mixed: `${base}.wav` };
+  if (await hasAudio(`${base}-mixed.mp3`)) return { mixed: `${base}-mixed.mp3` };
   return {};
 }
+export const audioPresent = (a) => !!(a && (a.split || a.stereo || a.mixed));
+// Whether the caller and our side can be told apart (transcripts by speaker, ?side= downloads).
+export const twoSided = (a) => !!(a && (a.split || a.stereo));
 
-// The recording as MP3: both sides mixed as the conversation sounded, or one side of a two-sided recording
-// (side 'caller' or 'answer'; null when the recording has only one mixed track).
-const ffmpegMp3 = (inputs, filter) => new Promise((resolve, reject) => {
-  const args = ['-loglevel', 'error', ...inputs.flatMap((f) => ['-i', f]), ...(filter ? ['-filter_complex', filter] : []), '-ac', '1', '-f', 'mp3', '-b:a', '48k', '-'];
-  const p = spawn('ffmpeg', args);
+const ffmpeg = (args, nice = false) => new Promise((resolve, reject) => {
+  const p = spawn('ffmpeg', ['-loglevel', 'error', ...args]);
+  if (nice) { try { os.setPriority(p.pid, 19); } catch { /* runs at normal priority */ } }
   const chunks = [];
   let err = '';
   p.stdout.on('data', (d) => chunks.push(d));
@@ -58,11 +72,92 @@ const ffmpegMp3 = (inputs, filter) => new Promise((resolve, reject) => {
   p.on('error', reject);
   p.on('close', (code) => (code === 0 ? resolve(Buffer.concat(chunks)) : reject(new Error(`ffmpeg exit ${code}: ${err.trim().slice(-300)}`))));
 });
-export async function recordingMp3({ split, mixed }, side) {
-  if (side) return split ? ffmpegMp3([side === 'caller' ? split.in : split.out]) : null;
+// Mono MP3 on stdout from the inputs, through an optional filter.
+const ffmpegMp3 = (inputs, filter) => ffmpeg([...inputs.flatMap((f) => ['-i', f]), ...(filter ? ['-filter_complex', filter] : []), '-ac', '1', '-f', 'mp3', '-b:a', '48k', '-']);
+
+// The recording as MP3: both sides mixed as the conversation sounded, or one side of a two-sided recording
+// (side 'caller' or 'answer'; null when the recording has only one mixed track).
+export async function recordingMp3({ split, stereo, mixed }, side) {
+  if (side) {
+    if (split) return ffmpegMp3([side === 'caller' ? split.in : split.out]);
+    return stereo ? ffmpegMp3([stereo], `pan=mono|c0=${side === 'caller' ? 'c0' : 'c1'}`) : null;
+  }
   if (split) return ffmpegMp3([split.in, split.out], 'amix=inputs=2:duration=longest:normalize=0');
+  if (stereo) return ffmpegMp3([stereo], 'pan=mono|c0=c0+c1');
   return mixed ? ffmpegMp3([mixed]) : null;
 }
+
+// One thing at a time per call: combining its files and transcribing it never overlap, so a transcription
+// never reads WAVs that are being replaced.
+const locks = new Map();
+function locked(id, fn) {
+  const next = (locks.get(id) || Promise.resolve()).then(fn, fn);
+  const tail = next.catch(() => {});
+  locks.set(id, tail);
+  tail.then(() => { if (locks.get(id) === tail) locks.delete(id); });
+  return next;
+}
+
+// Shrinks a finished call's recording to MP3. Resolves to the bytes saved.
+//   Two WAVs (detailed transcription): combined into one stereo MP3 (caller left, our side right) once the call
+//     is transcribed, about an eighth of the space; it can still be played, split by side and transcribed by
+//     speaker again. Until then the two WAVs stay as recorded.
+//   One mixed WAV (simple transcription): converted to a mono MP3 about a minute after the call ends, once
+//     Asterisk has closed the file.
+// The WAVs are deleted only once the MP3 is written in full.
+export const combineRecording = (c) => locked(c.id, () => combineNow(c));
+async function combineNow(c, { transcribed = c.transcript_status === 'done' } = {}) {
+  // An unanswered call's recording files are empty (recording starts at the answer): nothing to combine.
+  if (c.status !== 'answered') return 0;
+  const { split, mixed } = await recordingAudio(c);
+  let mp3;
+  let args;
+  let from;
+  if (split && transcribed) {
+    mp3 = split.in.replace(/-in\.wav$/, '.mp3');
+    from = [split.in, split.out];
+    // Each side panned to its own channel, then added; duration=longest keeps the longer side whole.
+    args = ['-i', split.in, '-i', split.out, '-filter_complex',
+      '[0:a]pan=stereo|c0=c0|c1=0*c0[l];[1:a]pan=stereo|c0=0*c0|c1=c0[r];[l][r]amix=inputs=2:duration=longest:normalize=0',
+      '-ac', '2', '-b:a', '64k'];
+  } else if (mixed?.endsWith('.wav')) {
+    mp3 = mixed.replace(/\.wav$/, '-mixed.mp3');
+    from = [mixed];
+    args = ['-i', mixed, '-ac', '1', '-b:a', '32k'];
+  } else return 0;
+  const tmp = `${mp3}.part`;
+  try {
+    await ffmpeg(['-y', ...args, '-f', 'mp3', tmp], true);
+    if (!(await stat(tmp).catch(() => null))?.size) throw new Error('the MP3 came out empty');
+    await rename(tmp, mp3);
+  } catch (e) {
+    await unlink(tmp).catch(() => {});
+    console.error('combine recording', c.id, e.message);
+    return 0;
+  }
+  let saved = -(await stat(mp3)).size;
+  for (const f of from) {
+    const st = await stat(f).catch(() => null);
+    if (st && await unlink(f).then(() => true).catch(() => false)) saved += st.size;
+  }
+  return saved;
+}
+
+// A stereo recording's two sides as temporary WAVs, for transcribing by speaker; fn gets { in, out } and the
+// files are removed afterwards.
+async function withSides(stereo, fn) {
+  const dir = await mkdtemp(join(os.tmpdir(), 'asterfi-rec-'));
+  const sides = { in: join(dir, 'in.wav'), out: join(dir, 'out.wav') };
+  try {
+    await ffmpeg(['-i', stereo, '-filter_complex', '[0:a]channelsplit=channel_layout=stereo[l][r]',
+      '-map', '[l]', '-ar', '16000', sides.in, '-map', '[r]', '-ar', '16000', sides.out], true);
+    return await fn(sides);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+}
+
+// Seconds from the start of the call to the start of its recording (recording starts once it's answered).
+export const recordingOffset = (c) => (c.answered_at && c.started_at
+  ? Math.max(0, Math.round((new Date(c.answered_at) - new Date(c.started_at)) / 1000)) : 0);
 
 // The transcript as an API/PDF consumer wants it: turns with each speaker's name, or plain text.
 export async function transcriptOf(c) {
@@ -74,6 +169,9 @@ export async function transcriptOf(c) {
   }
   return {
     status: c.transcript_status || 'none', // none | pending | done | failed
+    // Turn times count from the start of the recording, which begins when the call is answered; add this to
+    // put them on the call's own clock (the timeline's).
+    recordingOffset: recordingOffset(c),
     text: c.transcript ?? null,
     turns: turns?.length ? turns.map((t) => ({ speaker: t.who, name: names[t.who], start: t.start, end: t.end, text: t.text })) : null,
   };
@@ -96,18 +194,22 @@ async function transcribeSplit(split, model, timeout) {
 
 // Transcribes one call (a calls row) and stores the result; resolves true if it worked. Queued behind any
 // other transcription (one at a time, at the lowest CPU priority).
-export async function transcribeCall(c, audio) {
-  const { split, mixed } = audio || await recordingAudio(c);
+export async function transcribeCall(c) {
   await q(`UPDATE calls SET transcript_status='pending' WHERE id=$1`, [c.id]);
+  return locked(c.id, () => transcribeNow(c));
+}
+async function transcribeNow(c) {
+  // Read the files only now: they may have been combined while this waited.
+  const { split, stereo, mixed } = await recordingAudio(c);
   const { model } = await sttSettings();
   // Roughly real time on a small CPU at worst, plus room for waiting behind other transcriptions.
   const timeout = Math.min(90, 5 + 2 * Math.ceil((c.talk_seconds || c.duration || 0) / 60)) * 60 * 1000;
   try {
-    if (!split && !mixed) throw new Error('the recording is gone');
+    if (!split && !stereo && !mixed) throw new Error('the recording is gone');
     let text;
     let turns = null;
-    if (split) {
-      turns = await transcribeSplit(split, model, timeout);
+    if (split || stereo) {
+      turns = split ? await transcribeSplit(split, model, timeout) : await withSides(stereo, (s) => transcribeSplit(s, model, timeout));
       // The plain text (webhooks, search) names each side: the caller by number (the caller ID name is often
       // a flow's tag like "Service:"), and whoever answered.
       const u = c.answered_by ? await one('SELECT first_name, last_name FROM users WHERE extension=$1', [c.answered_by]) : null;
@@ -116,6 +218,8 @@ export async function transcribeCall(c, audio) {
     } else text = await transcribe(mixed, model, timeout);
     await q(`UPDATE calls SET transcript=$2, transcript_segments=$3, transcript_status='done' WHERE id=$1`, [c.id, text, turns && JSON.stringify(turns)]);
     publish('call.transcribed', { id: c.id, transcript: text, segments: turns });
+    // Transcribed, so a two-WAV recording can become one MP3 now.
+    if (split) await combineNow(c, { transcribed: true });
     return true;
   } catch (e) {
     console.error('call transcription', c.id, e.message);
@@ -166,7 +270,25 @@ export async function nightlyTranscribe() {
 }
 
 // A recording's files: two sides (-in, -out) for new ones, one mixed file for older ones.
-const filesOf = (file) => [`${RECORDINGS}/${file}-in.wav`, `${RECORDINGS}/${file}-out.wav`, `${RECORDINGS}/${file}.wav`];
+const filesOf = (file) => ['-in.wav', '-out.wav', '.mp3', '.wav', '-mixed.mp3'].map((x) => `${RECORDINGS}/${file}${x}`);
+
+// Finished calls' recordings still in WAVs that can shrink now (transcribed two-WAV ones, and mixed ones missed
+// while AsterFi was restarting or whose conversion failed): a few at a time on the cleanup tick, never while a
+// call is in progress.
+async function combineFinished() {
+  let saved = 0;
+  const rows = await q(`SELECT id, path, status, transcript_status FROM calls WHERE ${HAS_RECORDING} AND status='answered' AND ended_at < now() - interval '2 minutes'
+    AND transcript_status IS DISTINCT FROM 'pending' ORDER BY started_at DESC LIMIT 500`);
+  let n = 0;
+  for (const c of rows) {
+    if (n >= 20 || activeCalls().length) break;
+    const a = await recordingAudio(c);
+    if (!(a.split && c.transcript_status === 'done') && !a.mixed?.endsWith('.wav')) continue;
+    saved += await combineRecording(c);
+    n++;
+  }
+  if (n) console.log(`call recordings: combined ${n} recordings into MP3 (${(saved / 1048576).toFixed(1)} MB saved)`);
+}
 const recordingFile = (path) => (path || []).find((s) => s.step === 'recording')?.file;
 const HAS_RECORDING = `path @> '[{"step":"recording"}]'::jsonb AND recording_deleted_at IS NULL`;
 
@@ -238,7 +360,15 @@ export async function cleanupRecordings() {
 }
 
 export function startRecordingCleanup() {
-  const tick = () => cleanupRecordings().catch((e) => console.error('call recordings cleanup', e.message));
+  // A mixed recording becomes an MP3 a minute after the call ends (Asterisk closes the file at hangup); a
+  // two-WAV one waits for its transcript.
+  bus.on('event', (ev) => {
+    if (ev.event !== 'call.ended' || !recordingFile(ev.data?.path)) return;
+    setTimeout(() => one('SELECT id, path, status, transcript_status FROM calls WHERE id=$1', [ev.data.id])
+      .then((c) => c && combineRecording(c)).catch((e) => console.error('combine recording', ev.data.id, e.message)), 60 * 1000).unref();
+  });
+  const tick = () => combineFinished().catch((e) => console.error('combine recordings', e.message))
+    .then(() => cleanupRecordings()).catch((e) => console.error('call recordings cleanup', e.message));
   setTimeout(tick, 60 * 1000).unref();
   setInterval(tick, 15 * 60 * 1000).unref();
   // Overnight transcription: checked every 5 minutes, so it starts within 5 minutes of the window opening

@@ -11,7 +11,7 @@ export const RECORDINGS = '/var/spool/asterisk/monitor/asterfi';
 const prompt = (id) => (id ? `asterfi/prompt-${Number(id)}` : '');
 const hhmm = (s) => (/^\d{1,2}:\d{2}$/.test(s || '') ? s.padStart(5, '0') : null);
 
-export function compileFlow(flow, tz) {
+export function compileFlow(flow, tz, { splitRecording = true } = {}) {
   const fid = Number(flow.id);
   const nodes = flow.graph?.nodes || [];
   const edges = flow.graph?.edges || [];
@@ -49,9 +49,12 @@ export function compileFlow(flow, tz) {
   if (start?.data?.record) {
     L.push(' same => n,GotoIf($["${ASTERFI_REC}"!=""]?recd)',
       ' same => n,Set(__ASTERFI_REC=${CHANNEL(linkedid)})',
-      // Each side in its own file, so a transcript can say who said what: -in is the caller (audio read from
-      // this channel), -out is our side (what the caller hears). No mixed copy; playback mixes the two.
-      ` same => n,MixMonitor(,br(${RECORDINGS}/\${ASTERFI_REC}-in.wav)t(${RECORDINGS}/\${ASTERFI_REC}-out.wav))`,
+      // Detailed transcription: each side in its own file, so a transcript can say who said what: -in is the
+      // caller (audio read from this channel), -out is our side (what the caller hears); playback mixes the two.
+      // Simple transcription: one mixed file, half the space.
+      splitRecording
+        ? ` same => n,MixMonitor(,br(${RECORDINGS}/\${ASTERFI_REC}-in.wav)t(${RECORDINGS}/\${ASTERFI_REC}-out.wav))`
+        : ` same => n,MixMonitor(${RECORDINGS}/\${ASTERFI_REC}.wav,b)`,
       ' same => n,UserEvent(AsterFiRecording,File: ${ASTERFI_REC})',
       ' same => n(recd),NoOp()');
   }

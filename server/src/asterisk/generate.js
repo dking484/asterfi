@@ -174,7 +174,7 @@ export function renderVoicemail(users, general, groups = []) {
   return L.join('\n') + '\n';
 }
 
-function renderDialplan({ users, groups, flows, numbers, routes, trunks, general }) {
+function renderDialplan({ users, groups, flows, numbers, routes, trunks, general, recordings }) {
   const tz = general.timezone || 'America/New_York';
   const trunkById = new Map(trunks.filter((t) => t.enabled).map((t) => [t.id, t]));
   const L = [];
@@ -470,7 +470,9 @@ function renderDialplan({ users, groups, flows, numbers, routes, trunks, general
   }
   push('');
 
-  for (const f of flows) push(compileFlow(f, tz));
+  // Detailed transcription records each side on its own; simple records one mixed track (recordings.js).
+  const splitRecording = recordings?.transcription !== 'simple';
+  for (const f of flows) push(compileFlow(f, tz, { splitRecording }));
   return L.join('\n') + '\n';
 }
 
@@ -513,7 +515,7 @@ export function renderQueues(groups) {
 }
 
 export async function loadAll() {
-  const [users, groups, flows, numbers, routes, trunks, general] = await Promise.all([
+  const [users, groups, flows, numbers, routes, trunks, general, recordings] = await Promise.all([
     q('SELECT * FROM users ORDER BY extension'),
     q('SELECT * FROM ring_groups ORDER BY extension'),
     q('SELECT * FROM call_flows ORDER BY id'),
@@ -521,8 +523,9 @@ export async function loadAll() {
     q('SELECT * FROM outbound_routes ORDER BY priority, id'),
     q('SELECT * FROM trunks ORDER BY id'),
     getSetting('general'),
+    getSetting('recordings'),
   ]);
-  return { users, groups, flows, numbers, routes, trunks, general };
+  return { users, groups, flows, numbers, routes, trunks, general, recordings };
 }
 
 let ami = null;

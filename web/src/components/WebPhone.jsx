@@ -44,6 +44,44 @@ function useTones() {
   return { play, stop };
 }
 
+// How loud the microphone is, from the audio this browser is sending in the call: a bar that moves while you
+// talk, so you can tell the right microphone is picking you up. Muted shows an empty bar.
+function MicMeter({ session, muted }) {
+  const bar = useRef(null);
+  useEffect(() => {
+    const track = session?.connection?.getSenders?.().find((x) => x.track?.kind === 'audio')?.track;
+    if (!track) return undefined;
+    const ac = new (window.AudioContext || window.webkitAudioContext)();
+    const src = ac.createMediaStreamSource(new MediaStream([track]));
+    const an = ac.createAnalyser();
+    an.fftSize = 512;
+    src.connect(an);
+    const buf = new Float32Array(an.fftSize);
+    let level = 0;
+    let raf;
+    const draw = () => {
+      an.getFloatTimeDomainData(buf);
+      let sum = 0;
+      for (const v of buf) sum += v * v;
+      const rms = Math.sqrt(sum / buf.length);
+      // dB from -60 (silence) to 0, onto 0-100%; quick to rise, slow to fall.
+      const pct = Math.max(0, Math.min(100, ((20 * Math.log10(rms || 1e-6)) + 60) * (100 / 60)));
+      level = pct > level ? pct : level * 0.92;
+      if (bar.current) bar.current.style.width = `${track.enabled ? level : 0}%`;
+      raf = requestAnimationFrame(draw);
+    };
+    ac.resume?.();
+    draw();
+    return () => { cancelAnimationFrame(raf); src.disconnect(); ac.close().catch(() => {}); };
+  }, [session]);
+  return (
+    <div className="wp-meter" title={muted ? 'Muted' : 'Microphone level'}>
+      {muted ? <MicOff size={13} /> : <Mic size={13} />}
+      <div className="wp-meter-track"><div ref={bar} className="wp-meter-fill" /></div>
+    </div>
+  );
+}
+
 export default function WebPhone({ me }) {
   const [enabled, setEnabled] = useState(readPref);
   const [open, setOpen] = useState(false);
@@ -234,6 +272,7 @@ export default function WebPhone({ me }) {
               <div style={{ fontSize: 20, fontWeight: 600, margin: '6px 0 2px' }}>{party}</div>
               {call.remoteName && call.remote && <div className="muted small">{formatNumber(call.remote)}</div>}
               {call.state === 'active' && <div className="num" style={{ fontSize: 15, marginTop: 6 }}>{fmtDuration((Date.now() - call.startedAt) / 1000)}</div>}
+              {call.state === 'active' && <MicMeter session={session.current} muted={call.muted} />}
 
               {call.state === 'ringing' && (
                 <div className="wp-actions">

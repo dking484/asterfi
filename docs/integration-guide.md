@@ -140,7 +140,7 @@ To show which phones are ringing, also subscribe to `call.ringing`.
 
 ---
 
-`call.transcribed` is sent when a recorded call's transcript is ready: when someone clicks Transcribe in the call's details, through `POST /calls/:id/transcribe`, or during the overnight window (Settings → General → Call recordings). Its data is `{ id, transcript, segments }`: `id` is the call id, `transcript` the plain text (one `Name: text` line per turn), and `segments` the turns (`[{ who: "caller" | "answer", start, end, text }]`, or `null` for older recordings with both sides in one track). If transcription failed, `transcript` is `null` and `error` says so.
+`call.transcribed` is sent when a recorded call's transcript is ready: when someone clicks Transcribe in the call's details, through `POST /calls/:id/transcribe`, or during the overnight window (Settings → General → Call recordings). Its data is `{ id, transcript, segments }`: `id` is the call id, `transcript` the plain text (one `Name: text` line per turn), and `segments` the turns (`[{ who: "caller" | "answer", start, end, text }]`, or `null` for recordings with both sides in one track: the Simple transcription style, and recordings made before 0.2.0). If transcription failed, `transcript` is `null` and `error` says so.
 
 ## 3. REST API
 
@@ -206,7 +206,7 @@ Calls through a call flow with **Record calls** turned on are recorded once some
 | `recordingProtected` | `true` if the recording is protected from automatic deletion |
 | `transcriptStatus` | `none`, `pending`, `done` or `failed` |
 
-`GET /calls/:id/recording` returns the conversation as MP3. Recordings made since speaker separation was added keep each side in its own track, so `?side=caller` or `?side=answer` returns just that side (`400` for older, single-track recordings).
+`GET /calls/:id/recording` returns the conversation as MP3. With the **Detailed** transcription style (Settings → General → Call recordings), each side is recorded on its own, so `?side=caller` or `?side=answer` returns just that side. Once such a call is transcribed, AsterFi keeps its two sides as one compressed stereo file; this changes nothing here, and `?side=` still works. With the **Simple** style, and for recordings made before 0.2.0, both sides are in one track, and `?side=` returns `400`.
 
 `GET /calls/:id/transcript` returns:
 
@@ -214,6 +214,7 @@ Calls through a call flow with **Record calls** turned on are recorded once some
 {
   "callId": "1796244951.256",
   "status": "done",
+  "recordingOffset": 14,
   "text": "(860) 555-1234: Hi, I'm calling about my order.
 David King: Sure, let me pull that up.",
   "turns": [
@@ -223,7 +224,7 @@ David King: Sure, let me pull that up.",
 }
 ```
 
-`speaker` is `caller` or `answer` (whoever answered); `start` and `end` are seconds into the recording, and are approximate. `turns` is `null` for older recordings, which have both sides in one track; `text` is then a single block. Before transcription `status` is `none`, and `text` and `turns` are `null`.
+`speaker` is `caller` or `answer` (whoever answered); `start` and `end` are seconds into the recording, and are approximate. The recording starts when the call is answered; `recordingOffset` is the seconds from the start of the call to then, so `start + recordingOffset` is the time on the call's own clock (as in its timeline). `turns` is `null` for recordings with both sides in one track (the Simple transcription style, and recordings made before 0.2.0); `text` is then a single block. Before transcription `status` is `none`, and `text` and `turns` are `null`.
 
 `POST /calls/:id/transcribe` starts transcription on the server (one at a time, at low priority) and returns `202` right away; the `call.transcribed` webhook, or polling `GET /calls/:id/transcript` until `status` is `done`, gives the result. `409` means transcription isn't installed on this server.
 

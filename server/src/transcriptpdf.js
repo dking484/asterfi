@@ -77,7 +77,7 @@ export async function transcriptPdf(c) {
       const y = doc.y;
       const color = turn.speaker === 'answer' ? BLUE : GREEN;
       doc.font('Helvetica-Bold').fillColor(color).fontSize(10).text(turn.name, 54, y, { continued: true })
-        .font('Helvetica').fillColor(MUTED).text(`   ${clock(turn.start)}`);
+        .font('Helvetica').fillColor(MUTED).text(`   ${clock(turn.start + t.recordingOffset)}`);
       doc.fillColor('black').fontSize(11).text(turn.text, 54, doc.y + 2, { width: doc.page.width - 108, lineGap: 2 });
       doc.moveDown(0.7);
     }

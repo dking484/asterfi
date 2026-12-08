@@ -211,6 +211,21 @@ export ASTERFI_TLS_SAN="$SAN"
 bash "$REPO/deploy/setup.sh" >>"$LOG" 2>&1 || die "Configuration failed. Details: $LOG"
 note "Done"
 
+# --- clock ---------------------------------------------------------------------------------------------
+# Webhook signatures carry a timestamp that receivers check (usually within 5 minutes), so the clock has to
+# stay right. A VM's clock can jump when its tools set it from the host (VMware Tools does on restart);
+# chrony's default only steps the clock right after boot and otherwise slews it back over hours. Step it
+# whenever it's more than 10 s off. (systemd-timesyncd, Debian's default, already steps large errors.)
+CHRONY=/etc/chrony/chrony.conf
+if [ -f "$CHRONY" ] && ! grep -q '^makestep 10 -1$' "$CHRONY"; then
+  step "Keeping the clock accurate (chrony)"
+  [ -f "$CHRONY.pre-asterfi" ] || cp "$CHRONY" "$CHRONY.pre-asterfi"
+  if grep -q '^makestep' "$CHRONY"; then sed -i 's/^makestep .*/makestep 10 -1/' "$CHRONY"
+  else printf '\n# AsterFi: step the clock whenever it is more than 10 s off.\nmakestep 10 -1\n' >>"$CHRONY"; fi
+  systemctl restart chrony >>"$LOG" 2>&1 || systemctl restart chronyd >>"$LOG" 2>&1 || true
+  note "chrony now corrects the clock at once when it's more than 10 seconds off (was: only after boot)"
+fi
+
 # --- firewall ----------------------------------------------------------------------------------------
 if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
   step "Opening firewall ports (ufw)"

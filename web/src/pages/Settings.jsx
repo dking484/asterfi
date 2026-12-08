@@ -284,6 +284,7 @@ function RecordingRetention() {
         {tooBig && <div className="alert warn">That's more than this disk has room for ({fmtSize(room)} including what recordings already use), so the disk could fill up before any are deleted.</div>}
         <p className="muted small">Protected recordings (Protect recording, in a call's details) are never deleted automatically. When a recording is deleted the call stays in Call History, along with its transcript.</p>
         <button className="btn primary" disabled={!changed} onClick={() => (f.mode === 'keep' ? save() : setConfirm(true))}>Save</button>
+        <TranscriptionStyle data={data} onSaved={reload} />
         <NightlyTranscription data={data} onSaved={reload} />
       </div>
       {confirm && <Confirm title="Apply recording retention?" confirmLabel="Save and apply"
@@ -292,6 +293,28 @@ function RecordingRetention() {
           : `If recordings use more than ${f.maxGB} GB, the oldest unprotected ones will be deleted now until they fit. This can't be undone.`}
         onConfirm={save} onCancel={() => setConfirm(false)} />}
     </div>
+  );
+}
+
+// How calls are recorded, which decides what their transcripts can show.
+const STYLES = [
+  { value: 'simple', label: 'Simple', help: "Transcripts are written out as the call was spoken, without saying who is talking. Each call is recorded as one track and saved as a small MP3 right after it ends." },
+  { value: 'detailed', label: 'Detailed', help: 'Transcripts are split into turns for the caller and the person who answered (two speakers at most). Each side is recorded separately, which takes about twice the space until the call is transcribed; then the two are combined into one small MP3.' },
+];
+function TranscriptionStyle({ data, onSaved }) {
+  const [v, setV] = useState(data.transcription);
+  const toast = useToast();
+  useEffect(() => setV(data.transcription), [data]);
+  const save = async () => {
+    try { await api.put('/api/settings/recordings/transcription', { transcription: v }); toast('Transcription style saved'); onSaved(); } catch (e) { toast(e.message, 'error'); }
+  };
+  return (
+    <>
+      <div className="section-title">Transcription style</div>
+      <Seg value={v} onChange={setV} options={STYLES} />
+      <p className="muted small">{STYLES.find((s) => s.value === v)?.help} Applies to calls recorded from now on; earlier recordings keep the style they were made with.</p>
+      <button className="btn primary" disabled={v === data.transcription} onClick={save}>Save</button>
+    </>
   );
 }
 
@@ -582,7 +605,7 @@ function Integrations() {
                 <td style={{ fontWeight: 500 }}>{h.name}</td><td className="mono muted" style={{ maxWidth: 280, overflow: 'hidden', textOverflow: 'ellipsis' }}>{h.url}</td>
                 <td className="muted small">{h.events.includes('*') ? 'All events' : `${h.events.length} selected`}</td>
                 <td className="muted small">{h.last_delivery ? fmtWhen(h.last_delivery) : '—'}</td>
-                <td>{!h.enabled ? <span className="badge">Paused</span> : h.failed ? <span className="badge red">{h.failed} failed</span> : <span className="badge green">Active</span>}</td>
+                <td>{!h.enabled ? <span className="badge">Paused</span> : h.failed ? <span className="badge red" title="Deliveries that failed in the last 24 hours, after all retries">{h.failed} failed (24h)</span> : <span className="badge green">Active</span>}</td>
               </tr>
             ))}</tbody></table>
         )}
@@ -591,7 +614,7 @@ function Integrations() {
       <div className="card" style={{ marginTop: 16 }}>
         <div className="card-head"><KeyRound size={16} /><h2>API keys</h2></div>
         <div className="card-body">
-          <p className="muted small" style={{ marginTop: 0 }}>Other apps use an API key to read users and call history and to start click-to-call. Send it as <span className="mono">Authorization: Bearer &lt;key&gt;</span> to <span className="mono">{window.location.origin}/api/v1</span>.</p>
+          <p className="muted small" style={{ marginTop: 0 }}>Other apps use an API key to read users, call history, recordings and transcripts, and to start click-to-call. Send it as <span className="mono">Authorization: Bearer &lt;key&gt;</span> to <span className="mono">{window.location.origin}/api/v1</span>.</p>
           {newKey && <div className="alert info" style={{ display: 'block' }}><div style={{ marginBottom: 8 }}>Copy this key now. You won't be able to see it again.</div><CopyField value={newKey.key} /></div>}
           <div className="row" style={{ maxWidth: 480, marginBottom: 14 }}><input type="text" placeholder="Key name, e.g. CRM integration" value={keyName} onChange={(e) => setKeyName(e.target.value)} /><button className="btn" style={{ flex: '0 0 auto' }} disabled={!keyName} onClick={createKey}><Plus size={14} />Create key</button></div>
           {keys?.length > 0 && <table className="t"><thead><tr><th>Name</th><th>Key</th><th>Created</th><th>Last used</th><th></th></tr></thead><tbody>
@@ -600,10 +623,14 @@ function Integrations() {
           <details style={{ marginTop: 16 }}><summary className="small" style={{ cursor: 'pointer' }}>API endpoints</summary>
             <pre className="mono small" style={{ background: 'var(--panel-2)', padding: 12, borderRadius: 6, overflowX: 'auto' }}>{`GET  /api/v1/users                     List users and extensions
 GET  /api/v1/users/:extension          One user
-GET  /api/v1/calls?since=&until=&number=&extension=&status=&limit=
+GET  /api/v1/calls?since=&until=&number=&extension=&status=&recorded=&limit=
 GET  /api/v1/calls/active              Calls in progress
 GET  /api/v1/calls/:id                 One call, with its timeline
 POST /api/v1/calls                     Click-to-call: {"extension":"101","number":"8605550100"}
+GET  /api/v1/calls/:id/recording       Recording as MP3 (?side=caller or ?side=answer for one side)
+GET  /api/v1/calls/:id/transcript      Transcript, as turns by speaker
+GET  /api/v1/calls/:id/transcript.pdf  Transcript as a PDF
+POST /api/v1/calls/:id/transcribe      Start transcribing; call.transcribed webhook when done
 GET  /api/v1/voicemail?mailbox=101     Voicemail messages`}</pre>
           </details>
         </div>
@@ -621,6 +648,7 @@ function WebhookDrawer({ hook, events, onClose, onSaved, onReopen }) {
   const [tab, setTab] = useState('settings');
   const [confirm, setConfirm] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [clearing, setClearing] = useState(false);
   const { data: deliveries, reload } = useData(isNew ? null : `/api/webhooks/${hook.id}/deliveries`);
   const [open, setOpen] = useState(null);
   const toast = useToast();
@@ -660,6 +688,11 @@ function WebhookDrawer({ hook, events, onClose, onSaved, onReopen }) {
           <label key={e.name}><input type="checkbox" checked={f.events.includes(e.name)} onChange={() => toggleEvent(e.name)} /><div><div className="mono">{e.name}</div><div className="muted small">{e.description}</div></div></label>
         ))}</div>}
       </>}
+      {tab === 'deliveries' && hook.failed_total > 0 && (
+        <div className="row" style={{ alignItems: 'center', marginBottom: 10 }}>
+          <span className="muted small">{hook.failed_total} failed {hook.failed_total === 1 ? 'delivery' : 'deliveries'} in the log</span>
+          <button className="btn sm" style={{ flex: '0 0 auto', marginLeft: 'auto' }} onClick={() => setClearing(true)}><Trash2 size={13} />Clear failed</button>
+        </div>)}
       {tab === 'deliveries' && (deliveries?.length ? (
         <div className="order-list">{deliveries.map((d) => (
           <div key={d.id}>
@@ -690,6 +723,10 @@ const expected = crypto.createHmac('sha256', SECRET)
 const ok = crypto.timingSafeEqual(Buffer.from(v1), Buffer.from(expected));`}</pre>
         <p>Return any 2xx status within 10 seconds. Failed deliveries are retried after 30 s, 2 min, 10 min, 30 min and 2 h.</p>
       </div>}
+      {clearing && <Confirm title="Clear failed deliveries?" confirmLabel="Clear"
+        message={`The ${hook.failed_total} failed ${hook.failed_total === 1 ? 'delivery is' : 'deliveries are'} removed from this webhook's log for good, and won't be retried. Successful deliveries stay.`}
+        onConfirm={async () => { const r = await api.del(`/api/webhooks/${hook.id}/deliveries/failed`); setClearing(false); toast(`Cleared ${r.deleted} failed ${r.deleted === 1 ? 'delivery' : 'deliveries'}`); reload(); onReopen({ ...hook, failed: 0, failed_total: 0 }); }}
+        onCancel={() => setClearing(false)} />}
       {confirm && <Confirm title={`Delete ${hook.name}?`} message="Events will stop being sent to this URL." onConfirm={async () => { await api.del(`/api/webhooks/${hook.id}`); onSaved(); }} onCancel={() => setConfirm(false)} />}
     </Drawer>
   );

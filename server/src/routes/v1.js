@@ -5,7 +5,7 @@ import { activeCalls } from '../calltracker.js';
 import { listMessages } from '../voicemail.js';
 import { digits, extSafe } from '../asterisk/dest.js';
 import { clickToCall } from '../clicktocall.js';
-import { recordingAudio, recordingMp3, transcriptOf, transcribeCall } from '../recordings.js';
+import { recordingAudio, recordingMp3, audioPresent, transcriptOf, transcribeCall } from '../recordings.js';
 import { transcriptPdf, transcriptFilename } from '../transcriptpdf.js';
 import { sttSettings } from '../stt.js';
 
@@ -75,12 +75,12 @@ export default async function v1Routes(app, { ami }) {
   });
 
   // --- call recordings and transcripts ---
-  // The call, and its recording files ({ split } or { mixed }), or a 404 reply.
+  // The call, and its recording files (recordingAudio), or a 404 reply.
   const recorded = async (req, reply, needAudio = true) => {
     const c = await one('SELECT * FROM calls WHERE id=$1', [req.params.id]);
     if (!c || !isRecorded(c)) { reply.code(404).send({ error: 'This call was not recorded' }); return null; }
     const audio = await recordingAudio(c);
-    if (needAudio && !audio.split && !audio.mixed) { reply.code(404).send({ error: 'The recording has been deleted' }); return null; }
+    if (needAudio && !audioPresent(audio)) { reply.code(404).send({ error: 'The recording has been deleted' }); return null; }
     return { c, audio };
   };
   // MP3 of the conversation. ?side=caller or ?side=answer gets one side alone (recordings made as two sides).
@@ -111,7 +111,7 @@ export default async function v1Routes(app, { ami }) {
     if (!(await sttSettings()).available) return reply.code(409).send({ error: 'Transcription is not installed on this server' });
     if (r.c.transcript_status !== 'pending') {
       await q(`UPDATE calls SET transcript_status='pending' WHERE id=$1`, [r.c.id]);
-      transcribeCall(r.c, r.audio).catch(() => {});
+      transcribeCall(r.c).catch(() => {});
     }
     return reply.code(202).send({ callId: r.c.id, status: 'pending' });
   });
