@@ -352,7 +352,7 @@ function Inspector({ node, onChange, onDelete, flowId, flowName }) {
         </>}
         {node.type === 'hours' && <HoursEditor d={d} onChange={onChange} />}
         {node.type === 'notify' && <p className="muted small">When a call passes this block, an <span className="mono">ivr.keypress</span> webhook is sent with the caller's number and this block's label. Use it to open a ticket or trigger a screen-pop in another app.</p>}
-        {node.type === 'setname' && <Field label="Prefix" hint="Added in front of the caller's name so whoever answers knows which option they chose (max 12 characters)."><input type="text" maxLength={12} value={d.prefix || ''} onChange={set('prefix')} /></Field>}
+        {node.type === 'setname' && <Field label="Prefix" hint="Shown in front of the caller's name on the phone that rings, so whoever answers knows which option they chose (max 12 characters). Call History keeps the caller's own name."><input type="text" maxLength={12} value={d.prefix || ''} onChange={set('prefix')} /></Field>}
         {['user', 'group', 'voicemail', 'flow'].includes(node.type) && <Field label={{ user: 'User', group: 'Ring group', voicemail: 'Mailbox', flow: 'Call flow' }[node.type]}>
           <TargetSelect type={node.type} value={d.target} onChange={(v) => onChange({ target: v })} />
           {node.type === 'flow' && String(d.target) === String(flowId) && <div className="hint" style={{ color: 'var(--amber)' }}>This is the flow you're editing — callers will start over.</div>}

@@ -132,7 +132,9 @@ export function compileFlow(flow, tz, { splitRecording = true } = {}) {
         break;
 
       case 'setname':
-        L.push(`exten => s,1,Set(CALLERID(name)=${dpEsc(d.prefix).slice(0, 12)}\${CALLERID(name)})`);
+        // The tag is for the phones' screens; Call History keeps the caller's own name (see AsterFiTag).
+        L.push(`exten => s,1,UserEvent(AsterFiTag,Tag: ${dpEsc(d.prefix).slice(0, 12)})`);
+        L.push(` same => n,Set(CALLERID(name)=${dpEsc(d.prefix).slice(0, 12)}\${CALLERID(name)})`);
         L.push(` same => n,${jump(n.id, 'next')}`);
         break;
 

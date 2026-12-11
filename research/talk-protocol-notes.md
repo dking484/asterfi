@@ -69,3 +69,15 @@ Other controller→device `_type`s: `contacts {contacts:[...]}`, `show_message {
 5. Later: contacts, call_log, presence, call control messages for full parity.
 
 Open detail: exact envelope `name` the controller uses when SENDING config (the body carries `_type:"config"`; the outer header `name` is likely "config"/"message" — confirm from the send path / the phone's handler). Start by sending `_type:"config"` as the payload with an event-style envelope and watch the phone's reaction (it's the oracle).
+
+## Call parking (implemented after 0.2.1)
+- Controller → phone events (ucp4): `parking_lots_update` body `[{uuid, name, number:"parking_lot_uuid_<uuid>"}]`
+  and `parked_calls_update` body `[{number:"unpark_<lot>_<parked_number>", parked_number, slot, caller_name,
+  parked_by_user_uuid, parked_by_user_id, park_date(ms), parking_lot_uuid}]` (console modules 95503 / 42833).
+  Sent on connect and whenever the parked list changes.
+- The phone parks by transferring the call to `parking_lot_uuid_<uuid>`, and picks up by dialing the parked
+  call's `number`. `parked_number` is the parked caller's number (the console keys parked calls by it).
+- AsterFi: one lot, uuid `default`, held in Asterisk's default res_parking lot (spaces 701-720). Dialplan
+  `[asterfi-park]` handles both strings; the server sets global `ASTERFI_PARK_<digits>` = space so
+  `unpark_default_<caller number>` finds the space. Asterisk's own 700/7xx extensions are not included
+  (700 can be a flow/group/user extension here).

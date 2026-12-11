@@ -104,6 +104,14 @@ function onNewchannel(e) {
 
 const known = (v) => (v && v !== '<unknown>' ? v : null);
 
+// A call flow's "Tag caller" step puts a prefix such as "Service:" in front of the caller ID name so phones show
+// which menu the caller came through. Calls keep the caller's own name; the tags are removed here.
+function untag(c, name) {
+  let n = known(name);
+  for (const t of c?.tags || []) if (n && n.startsWith(t)) n = n.slice(t.length);
+  return n?.trim() || null;
+}
+
 // Caller ID is sometimes set after the channel is created.
 function onNewCallerid(e) {
   const c = calls.get(e.Linkedid);
@@ -111,7 +119,7 @@ function onNewCallerid(e) {
   // outgoing caller ID (such as the company number) for the carrier, but the call is still the user's.
   if (!c || e.Uniqueid !== c.id || c.clickToCall || (c.direction === 'outbound' && c.fromExt)) return;
   c.fromNum = known(e.CallerIDNum) || c.fromNum;
-  c.fromName = known(e.CallerIDName) || c.fromName;
+  c.fromName = untag(c, e.CallerIDName) || c.fromName;
 }
 
 function callFor(e) {
@@ -183,8 +191,12 @@ function onUserEvent(e) {
       // A waiting caller pressed 2 to request a callback at their number.
       c.path.push({ at: new Date(), step: 'callback', group: e.Group });
       c.callbackGroup = e.Group;
-      publish('call.callback', { callId: c.id, group: e.Group, from: e.From || c.fromNum, fromName: e.Name || c.fromName, at: new Date() });
-      notifyCallback(e.Group, e.From || c.fromNum, e.Name || c.fromName).catch((err) => console.error('callback notify', err.message));
+      publish('call.callback', { callId: c.id, group: e.Group, from: e.From || c.fromNum, fromName: untag(c, e.Name) || c.fromName, at: new Date() });
+      notifyCallback(e.Group, e.From || c.fromNum, untag(c, e.Name) || c.fromName).catch((err) => console.error('callback notify', err.message));
+      break;
+    case 'AsterFiTag':
+      // Sent just before the tag is added to the caller ID name; drop it from a name already tagged.
+      if (e.Tag) { (c.tags ||= []).unshift(e.Tag); c.fromName = untag(c, c.fromName); }
       break;
     case 'AsterFiIvr':
       c.path.push({ at: new Date(), step: 'ivr', flow: Number(e.Flow), node: e.Node, key: e.Key || null });

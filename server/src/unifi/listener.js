@@ -48,6 +48,7 @@ export async function reprovisionDevice(mac) {
   ws.send(encodeMessage({ id: randomUUID(), type: 'event', timestamp: Date.now(), name: 'profiles_update' }, buildProfiles(user, host, { did: await userDid(user) })));
   await pushDirectory(mac);
   await pushCallLog(mac);
+  await pushParking([mac], { lots: true });
   return true;
 }
 
@@ -99,6 +100,56 @@ async function addToCallLogs(callId) {
     const e = phoneLogEntry(c, extension);
     if (ws && ws.readyState === ws.OPEN && e.number) sendEvent(ws, 'call_log_entries_updated', [e]);
   }
+}
+
+// ---------------------------------------------------------------- call parking
+// One lot, shared by everyone, shown on the phone's Parking screen. Its calls live in Asterisk's default lot.
+const PARKING_LOTS = [{ uuid: 'default', name: 'Parking', number: 'parking_lot_uuid_default' }];
+const PARK_EVENTS = new Set(['ParkedCall', 'UnParkedCall', 'ParkedCallTimeOut', 'ParkedCallGiveUp', 'ParkedCallSwap']);
+
+// The calls parked now, shaped like the console's inform_parked_calls (module 42833). The phone picks one up by
+// dialing its `number`: unpark_<lot>_<parked caller's number>.
+async function parkedCalls() {
+  const r = await ami?.action({ Action: 'ParkedCalls' }).catch(() => null);
+  const parked = (r?.events || []).filter((e) => e.Event === 'ParkedCall');
+  const exts = parked.map((e) => /^PJSIP\/(\d+)/.exec(e.ParkerDialString || '')?.[1]).filter(Boolean);
+  const users = exts.length ? await q('SELECT id, extension FROM users WHERE extension = ANY($1)', [exts]) : [];
+  return parked.map((e) => {
+    const space = String(e.ParkingSpace);
+    const caller = String(e.ParkeeCallerIDNum || '').replace(/[^0-9+]/g, '');
+    const parkedNumber = caller.replace(/\D/g, '') ? caller : space;
+    const ext = /^PJSIP\/(\d+)/.exec(e.ParkerDialString || '')?.[1];
+    const by = users.find((u) => u.extension === ext);
+    return {
+      number: `unpark_default_${parkedNumber}`, parked_number: parkedNumber, slot: Number(space) - 700,
+      caller_name: e.ParkeeCallerIDName && e.ParkeeCallerIDName !== '<unknown>' ? e.ParkeeCallerIDName : undefined,
+      parked_by_user_uuid: by ? String(by.id) : undefined, parked_by_user_id: by ? String(by.id) : null,
+      park_date: Date.now() - Number(e.ParkingDuration || 0) * 1000, parking_lot_uuid: 'default',
+    };
+  });
+}
+
+async function pushParking(macs, { lots = false } = {}) {
+  const list = await parkedCalls();
+  // The dialplan maps the caller's number in unpark_default_<number> back to the space it's parked in.
+  for (const c of list) {
+    const digits = c.parked_number.replace(/\D/g, '');
+    if (digits && c.parked_number !== String(c.slot + 700)) {
+      await ami?.action({ Action: 'Setvar', Variable: `ASTERFI_PARK_${digits}`, Value: String(c.slot + 700) }).catch(() => null);
+    }
+  }
+  for (const mac of macs) {
+    const ws = deviceSockets.get(mac);
+    if (!ws || ws.readyState !== ws.OPEN) continue;
+    if (lots) sendEvent(ws, 'parking_lots_update', PARKING_LOTS);
+    sendEvent(ws, 'parked_calls_update', list);
+  }
+}
+
+let parkTimer = null;
+function scheduleParkingPush() {
+  clearTimeout(parkTimer);
+  parkTimer = setTimeout(() => pushParking([...deviceSockets.keys()]).catch((e) => console.error('unifi parking push', e.message)), 300);
 }
 
 // Directory changed (a user, group, or contact was edited): refresh every connected phone, coalescing bursts.
@@ -187,6 +238,7 @@ export function initUnifi(amiClient) {
   ami = amiClient;
   // call.ended fires just after the call is saved.
   bus.on('event', (ev) => { if (ev.event === 'call.ended') setTimeout(() => addToCallLogs(ev.data.id).catch((e) => console.error('unifi call log', e.message)), 500); });
+  ami?.on('event', (e) => { if (PARK_EVENTS.has(e.Event)) scheduleParkingPush(); });
   startDiscovery();
   startInform();
 }
@@ -321,6 +373,7 @@ function startInform() {
           ctx.onProvisioned = () => {
             pushDirectory(ctx.mac).catch((e) => log('directory-error', { message: e.message }));
             pushCallLog(ctx.mac).catch((e) => log('call-log-error', { message: e.message }));
+            pushParking([ctx.mac], { lots: true }).catch((e) => log('parking-error', { message: e.message }));
             const ext = ctx.profiles?.[0]?.sip?.user;
             if (ext) pushUserState(ext).catch((e) => log('user-state-error', { message: e.message }));
           };
@@ -387,10 +440,11 @@ async function handleInform(buf, req, res) {
   res.writeHead(200, { 'content-type': 'application/x-binary', connection: 'close' }).end(reply);
 }
 
+let captureSeq = 0;
 async function saveCapture(mac, capture) {
   const dir = path.join(CAPTURE_DIR, mac.replace(/:/g, ''));
   await mkdir(dir, { recursive: true });
-  await writeFile(path.join(dir, `${Date.now()}.json`), JSON.stringify(capture, null, 2));
+  await writeFile(path.join(dir, `${Date.now()}-${String(++captureSeq % 1000).padStart(3, '0')}.json`), JSON.stringify(capture, null, 2));
   const files = (await readdir(dir)).filter((f) => f.endsWith('.json')).sort();
   for (const f of files.slice(0, Math.max(0, files.length - KEEP_CAPTURES))) await rm(path.join(dir, f), { force: true });
 }
